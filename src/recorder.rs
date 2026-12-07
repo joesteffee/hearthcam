@@ -43,8 +43,8 @@
 //! - Restart safety: before spawning, stale `*.mp4.part` files in the day
 //!   directory are removed (they belong to a crashed run of *this* stream
 //!   only), and the highest existing `seg_` index is scanned; ffmpeg is
-//!   started with `-segment_start_number max+1` so a restart never overwrites
-//!   already-indexed segments.
+//!   started with `-segment_start_number max+1` (0 when the directory is
+//!   fresh) so a restart never overwrites already-indexed segments.
 //! - Day directories: computed from UTC at each ffmpeg (re)spawn. If a
 //!   long-lived ffmpeg writes past midnight its segments continue in the
 //!   spawn-date directory — accepted per contract; retention is age-based,
@@ -139,6 +139,13 @@ fn final_name(index: u64) -> String {
 /// Highest `seg_` index present in `dir` (final `.mp4` or leftover `.part`),
 /// 0 if none.
 fn scan_max_index(dir: &Path) -> Result<u64> {
+    Ok(scan_max_index_opt(dir)?.unwrap_or(0))
+}
+
+/// Like [`scan_max_index`], but `Ok(None)` when the directory holds no valid
+/// `seg_` file at all — lets callers distinguish "fresh directory" (first
+/// segment index is 0) from "highest existing index is 0" (restart at 1).
+fn scan_max_index_opt(dir: &Path) -> Result<Option<u64>> {
     let mut max: Option<u64> = None;
     let entries = std::fs::read_dir(dir).with_context(|| format!("scanning {}", dir.display()))?;
     for entry in entries.flatten() {
@@ -154,7 +161,7 @@ fn scan_max_index(dir: &Path) -> Result<u64> {
             }
         }
     }
-    Ok(max.unwrap_or(0))
+    Ok(max)
 }
 
 /// Remove stale `*.mp4.part` files (crashed-run leftovers) from `dir`.
@@ -282,7 +289,10 @@ async fn record_once(
     // A crashed previous run may have left in-flight parts; this recorder is
     // the only writer for this (camera, tier), so they are safe to drop.
     clean_stale_parts(&dir);
-    let start_number = scan_max_index(&dir).map(|n| n.saturating_add(1)).unwrap_or(0);
+    // Fresh day dir → first segment is seg_000000; a restart continues after
+    // the highest existing index. Scan errors fall back to 0 as before.
+    let start_number =
+        scan_max_index_opt(&dir).ok().flatten().map_or(0, |n| n.saturating_add(1));
 
     let pattern = dir.join("seg_%06d.mp4.part");
     let args = ffmpeg_args(url, segment_secs, start_number, &pattern.to_string_lossy());

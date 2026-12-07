@@ -54,9 +54,11 @@ fn db_open_creates_wal_and_schema() {
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
     assert_eq!(mode.to_lowercase(), "wal");
-    let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    // `synchronous` is per-connection and is NOT persisted in the database
+    // file: a fresh connection always reports FULL (2). Verify NORMAL on the
+    // connection Db itself owns.
+    let sync = db.synchronous_pragma().unwrap();
     assert_eq!(sync, 1); // NORMAL
-    let _ = db;
 }
 
 #[test]
@@ -191,19 +193,26 @@ fn plan_expiry_only() {
 #[test]
 fn plan_watermark_trigger() {
     // Usage above high: plan everything, expired first, rest oldest-first.
+    // Two tiers with different max_ages so "expired first" is actually
+    // observable: with a single max_age the expired set is always a prefix
+    // of the oldest-first order, which would make the rule vacuous.
     let segs = vec![
-        seg(10, "cam", "main", NOW - 100), // expired, newest
-        seg(20, "cam", "main", NOW - 500), // oldest overall
-        seg(30, "cam", "main", NOW - 50),
+        seg(10, "fast", "main", NOW - 500), // expired (age 500 > 100), NOT the oldest
+        seg(20, "slow", "main", NOW - 900), // oldest overall, NOT expired (900 < 10_000)
+        seg(30, "fast", "main", NOW - 200), // expired (age 200 > 100)
     ];
-    let m = ages(&[("cam", "main", 300)]);
+    let m = ages(&[("fast", "main", 100), ("slow", "main", 10_000)]);
     let got = plan_deletions(&segs, &m, NOW, 0.95, HIGH, LOW, HARD_FLOOR);
     assert_eq!(got.len(), 3, "all segments planned above high watermark");
     // Caller consumes batches and rechecks live usage until <= low.
+    // Expired segments come first even though an older segment is not
+    // expired: 20 is the oldest overall, but its tier's max_age is not
+    // reached, while 10 is expired.
     assert_eq!(got.first(), Some(&10), "expired segment comes first");
-    // Rest oldest-first: 20 (end 500 ago) before 30 (end 50 ago).
+    // Within the expired group oldest-first (10 ended 500 ms ago, 30 at
+    // 200 ms); the non-expired remainder follows, oldest-first.
     let rest: Vec<&i64> = got.iter().filter(|&&id| id != 10).collect();
-    assert_eq!(rest, vec![&20, &30]);
+    assert_eq!(rest, vec![&30, &20], "expired 30 before non-expired 20");
 }
 
 #[test]
@@ -238,8 +247,10 @@ fn plan_hard_floor_ignores_max_age() {
     let m = ages(&[("cam", "main", u64::MAX / 2)]);
     let got = plan_deletions(&segs, &m, NOW, 0.995, HIGH, LOW, HARD_FLOOR);
     assert_eq!(got, vec![1, 2], "hard floor deletes everything oldest-first");
-    // At exactly the floor there is no hard-floor behavior.
-    assert!(plan_deletions(&segs, &m, NOW, HARD_FLOOR, HIGH, LOW, HARD_FLOOR).is_empty());
+    // At exactly the floor there is no hard-floor behavior. (high = 1.0 so
+    // the watermark branch cannot mask this bound either — same convention
+    // as the lib-level retention::tests::boundaries test.)
+    assert!(plan_deletions(&segs, &m, NOW, HARD_FLOOR, 1.0, LOW, HARD_FLOOR).is_empty());
 }
 
 #[test]
@@ -362,7 +373,9 @@ for a in "$@"; do
   prev="$a"
 done
 for i in 0 1 2; do
-  num=$((start + i))
+  # ffmpeg printf-pads %06d (seg_000000); mimic that or the recorder's
+  # 6-digit part scan never recognizes these files.
+  num=$(printf '%06d' $((start + i)))
   out="${pattern//%06d/$num}"
   echo "fake video segment $num" > "$out"
   sleep 1
@@ -432,7 +445,9 @@ async fn recorder_indexes_fake_ffmpeg_segments() {
     // `===RUN===` separator per invocation (the recorder may restart it after
     // the fake exits), so check the FIRST run block for start_number 0.
     let args = std::fs::read_to_string(&args_file).unwrap();
-    let first_run = args.split("===RUN===").next().unwrap().to_string();
+    // The file *starts* with the separator, so split() yields ["", block1,
+    // block2, ...]; the first run block is the second element.
+    let first_run = args.split("===RUN===").nth(1).unwrap().to_string();
     for needle in [
         "-rtsp_transport",
         "tcp",

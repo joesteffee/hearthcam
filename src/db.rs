@@ -62,7 +62,10 @@ fn now_ms() -> u64 {
 /// Validate that `p` is safe to store: non-empty, relative to the
 /// recordings root, and free of `..` components.
 fn validate_relative_path(p: &str) -> Result<()> {
-    anyhow::ensure!(!p.is_empty(), "segment path must not be empty");
+    anyhow::ensure!(
+        !p.is_empty(),
+        "segment path must be relative to recordings.root (empty path)"
+    );
     anyhow::ensure!(
         !p.starts_with('/') && !p.starts_with('\\'),
         "segment path must be relative to recordings.root, got {p:?}"
@@ -229,6 +232,18 @@ impl Db {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok((count as u64, bytes as u64))
+    }
+
+    /// The effective `PRAGMA synchronous` value of the connection this
+    /// `Db` owns (1 = NORMAL, as configured by `Db::open`).
+    ///
+    /// `synchronous` is per-connection and is NOT persisted in the database
+    /// file, so a *fresh* connection to the same path always reports FULL
+    /// (2). Tests that verify `Db::open` applied `synchronous=NORMAL` must
+    /// ask this connection, not a fresh one.
+    pub fn synchronous_pragma(&self) -> Result<i64> {
+        let conn = self.conn()?;
+        Ok(conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?)
     }
 }
 

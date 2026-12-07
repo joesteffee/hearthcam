@@ -186,8 +186,10 @@ impl TsDemuxer {
             return;
         }
         let section_len = (usize::from(t[1] & 0x0f) << 8) | usize::from(t[2]);
-        // Skip CRC (4 bytes); sections end 3 + section_len bytes in.
-        let end = (3 + section_len).min(t.len().saturating_sub(4));
+        // The section ends 3 + section_len bytes in; the trailing 4 bytes
+        // (CRC) are NOT part of the program loop. Clamp to what we have —
+        // never parse packet padding or the next packet's bytes as entries.
+        let end = (3 + section_len).saturating_sub(4).min(t.len());
         let mut pos = 8; // table_id..last_section_number = 8 bytes
         while pos + 4 <= end {
             let program_number = u16::from(t[pos]) << 8 | u16::from(t[pos + 1]);
@@ -211,7 +213,8 @@ impl TsDemuxer {
             return;
         }
         let section_len = (usize::from(t[1] & 0x0f) << 8) | usize::from(t[2]);
-        let end = (3 + section_len).min(t.len().saturating_sub(4));
+        // Exclude the trailing 4-byte CRC from the ES loop range (see PAT).
+        let end = (3 + section_len).saturating_sub(4).min(t.len());
         if end < 12 {
             return;
         }
@@ -300,7 +303,16 @@ impl TsDemuxer {
     fn flush_pes(pid: u16, entry: &mut PesBuf, is_video: bool, out: &mut Vec<TapFrame>) {
         let pts_ms = entry.pts_ms.unwrap_or(0);
         let header_len = entry.header_len;
-        let payload = &entry.buf[header_len.min(entry.buf.len())..];
+        // Truncate to the declared PES packet length when known: TS packet
+        // stuffing beyond the PES end (zero padding or adaptation fillers
+        // counted into the buffer) must not leak into the emitted frame.
+        // When the length is unknown (0, e.g. ffmpeg video PES), take all.
+        let end = if entry.required != 0 {
+            entry.required.min(entry.buf.len())
+        } else {
+            entry.buf.len()
+        };
+        let payload = &entry.buf[header_len.min(end)..end];
         if is_video {
             for nal in split_annexb(payload) {
                 out.push(TapFrame::Video {

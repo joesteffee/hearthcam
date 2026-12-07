@@ -129,14 +129,18 @@ fn pmt_packets(video_pid: u16, audio_pid: u16) -> Vec<[u8; TS]> {
 fn pes_packets(pid: u16, stream_id: u8, pts_ms: u64, payload: &[u8]) -> Vec<[u8; TS]> {
     let pts = pts_ms * 90;
     let pb = pts_bytes(pts);
-    // PES: 00 00 01 <sid> <len:2> 0x80 0x00 <pts:5> <payload>
-    let hdr_data_len = 7usize; // flags(1) + additional(1) + pts(5)
-    let pkt_len = (hdr_data_len + payload.len()) as u32; // may be 0 for huge; fine here
+    // ISO 13818-1 PES, byte-for-byte the layout real ffmpeg emits (verified
+    // against `ffmpeg -f mpegts` output): 00 00 01 <sid> <len:2> 0x80
+    // (marker byte) 0x80 (PTS_DTS_flags='10') 0x05 (PES_header_data_length)
+    // <pts:5> <payload>. packet_length counts bytes after the length field:
+    // 3 header bytes + 5 PTS bytes + payload.
+    let pkt_len = (8 + payload.len()) as u32;
     let mut pes = vec![0x00, 0x00, 0x01, stream_id];
     pes.push(((pkt_len >> 8) & 0xff) as u8);
     pes.push((pkt_len & 0xff) as u8);
-    pes.push(0x80); // '10' + no other flags → PTS present per demuxer check
-    pes.push(0x00); // PES_header_data_length handled via b[8]=0
+    pes.push(0x80); // marker byte
+    pes.push(0x80); // flags byte: PTS_DTS_flags = '10' → PTS only
+    pes.push(5); // PES_header_data_length = 5 (the PTS bytes)
     pes.extend_from_slice(&pb);
     pes.extend_from_slice(payload);
 
@@ -309,7 +313,9 @@ fn ts_demux_pat_change_resyncs() {
     assert_eq!(frames.len(), 1);
 
     // PAT now points at a *different* PMT PID → streams reset.
-    for pkt in pat_packets(0x2000) {
+    // (0x1ffd, not 0x2000: TS PIDs are 13 bits, max 0x1fff — 0x2000 would
+    // truncate to 0x0000, the PAT PID itself.)
+    for pkt in pat_packets(0x1ffd) {
         d.push_packet(pkt);
     }
     let mut frames = Vec::new();
@@ -321,10 +327,10 @@ fn ts_demux_pat_change_resyncs() {
         "old video PID must be ignored after PAT change"
     );
 
-    // New PMT (carried on the new PAT PID 0x2000), then video flows again.
+    // New PMT (carried on the new PMT PID 0x1ffd), then video flows again.
     for mut pkt in pmt_packets(0x103, 0x104) {
-        pkt[1] = (pkt[1] & 0xe0) | ((0x2000 >> 8) as u8 & 0x1f);
-        pkt[2] = (0x2000 & 0xff) as u8;
+        pkt[1] = (pkt[1] & 0xe0) | ((0x1ffd >> 8) as u8 & 0x1f);
+        pkt[2] = (0x1ffd & 0xff) as u8;
         d.push_packet(pkt);
     }
     let mut frames = Vec::new();
