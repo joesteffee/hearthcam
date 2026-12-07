@@ -17,11 +17,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata curl xz-utils \
  && rm -rf /var/lib/apt/lists/*
 ADD https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz /tmp/ffmpeg.tar.xz
+# BtbN nests binaries under <release>/bin/ — extract then locate with find
+# (a one-level /tmp/*/ffmpeg glob misses the two-level path).
 RUN set -eux; \
-    tar -xf /tmp/ffmpeg.tar.xz -C /tmp --wildcards '*/ffmpeg' '*/ffprobe'; \
-    install -m 755 /tmp/*/ffmpeg /usr/local/bin/ffmpeg; \
-    install -m 755 /tmp/*/ffprobe /usr/local/bin/ffprobe; \
-    rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg-*; \
+    mkdir -p /tmp/ff; \
+    tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ff --strip-components=1 '*/bin/ffmpeg' '*/bin/ffprobe'; \
+    install -m 755 /tmp/ff/bin/ffmpeg /usr/local/bin/ffmpeg; \
+    install -m 755 /tmp/ff/bin/ffprobe /usr/local/bin/ffprobe; \
+    rm -rf /tmp/ff /tmp/ffmpeg.tar.xz; \
     ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_nvenc
 COPY --from=build /src/target/release/hearthcam /usr/local/bin/hearthcam
 EXPOSE 3000 51830 8554
