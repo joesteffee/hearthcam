@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     fn nal(type_: u8, len: usize) -> Vec<u8> {
-        let mut v = vec![0x67 | (type_ & 0x1f)]; // NRI=11, f=0
+        let mut v = vec![0x60 | (type_ & 0x1f)]; // NRI=11, f=0, type in low 5 bits
         v.resize(len, 0xab);
         v
     }
@@ -178,7 +178,7 @@ mod tests {
         }
         assert_eq!(out[0][1] & 0x80, 0x80, "S bit on first");
         assert_eq!(out[0][1] & 0x40, 0, "E bit off first");
-        assert_eq!(*out.last().unwrap()[1] & 0x40, 0x40, "E bit on last");
+        assert_eq!(out.last().unwrap()[1] & 0x40, 0x40, "E bit on last");
         for p in &out[1..out.len() - 1] {
             assert_eq!(p[1] & 0xc0, 0, "middle packets have neither S nor E");
         }

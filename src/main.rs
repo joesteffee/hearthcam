@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
                 cfg.recordings.root.clone(),
                 cfg.ffmpeg_bin.clone(),
                 cfg.recordings.segment_secs,
-                shutdown_rx.clone(),
+                shutdown_rx.resubscribe(),
             )));
             tasks.push(tokio::spawn(hearthcam::tap::run_tap(
                 cam.name.clone(),
@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
                 stream.url.clone(),
                 cfg.ffmpeg_bin.clone(),
                 hub.clone(),
-                shutdown_rx.clone(),
+                shutdown_rx.resubscribe(),
             )));
         }
     }
@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
         cfg.recordings.clone(),
         cfg.cameras.clone(),
         cfg.recordings.root.clone(),
-        shutdown_rx.clone(),
+        shutdown_rx.resubscribe(),
     )));
 
     if cfg.restream.enabled {
@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
             hub.clone(),
             cfg.restream.clone(),
             cfg.cameras.clone(),
-            shutdown_rx.clone(),
+            shutdown_rx.resubscribe(),
         )));
     }
 
@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
             cfg.transcode.clone(),
             cfg.ffmpeg_bin.clone(),
             cfg.data_dir.clone(),
-            shutdown_rx.clone(),
+            shutdown_rx.resubscribe(),
         )));
     }
 
