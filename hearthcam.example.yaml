@@ -1,0 +1,91 @@
+# hearthcam.example.yaml — copy to /etc/hearthcam/hearthcam.yaml (or the
+# container mount), fill in REAL credentials, chmod 600, never commit.
+#
+# Every field except cameras[].streams[].url has a default; see README.
+
+listen: "0.0.0.0:3000"          # web UI + API
+ffmpeg_bin: "ffmpeg"            # inside the container image: /usr/local/bin/ffmpeg
+
+data_dir: "/data"               # SQLite index, HomeKit pairings, session key
+
+recordings:
+  root: "/recordings"           # recording root (the Scrypted drive)
+  segment_secs: 10              # segment length
+  high_watermark: 0.92          # above this fraction full, delete oldest-first…
+  low_watermark: 0.85           # …until usage drops to this fraction
+  tick_secs: 60                 # retention governor period
+
+homekit:
+  enabled: true
+  mode: "single"                # "single" (one accessory, 8 camera services —
+                                # preferred, spike-gated) | "per-camera" (fallback)
+  port: 51830
+  advertise: true               # mDNS advertisement on the LAN
+  # only: "front"               # restrict exposure to one camera (spike runs)
+
+restream:
+  enabled: false
+  port: 8554
+  # token: "change-me"          # if set, clients must present ?token= or basic auth
+
+transcode:
+  engine: "auto"                # "auto" (NVENC, fallback CPU libx264) | "nvenc" | "cpu"
+
+cameras:
+  # TRENDnet cameras: H.264, no audio track. Any RTSP path works; /unicast used here.
+  - name: front
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.5:554/unicast"
+        retention: { max_age: "7d" }
+  - name: porch
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.4:554/unicast"
+        retention: { max_age: "7d" }
+  - name: garage
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.10:554/unicast"
+        retention: { max_age: "7d" }
+  - name: yard
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.7:554/unicast"
+        retention: { max_age: "7d" }
+  - name: sidewest          # currently unresponsive on the LAN — keep or drop
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.6:554/unicast"
+        retention: { max_age: "7d" }
+
+  # Reolink cameras: H.265 main + AAC audio; H.264 sub for web/HomeKit-direct.
+  # Recording uses main (HEVC copies fine); web playback uses sub unless the
+  # HomeKit transcode path is active.
+  - name: driveway
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.3:554/h264Preview_01_main"
+        h265: true
+        retention: { max_age: "14d" }
+      - tier: sub
+        url: "rtsp://admin:PASSWORD@10.2.0.3:554/h264Preview_01_sub"
+        retention: { max_age: "14d" }
+  - name: yard2
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.8:554/h264Preview_01_main"
+        h265: true
+        retention: { max_age: "14d" }
+      - tier: sub
+        url: "rtsp://admin:PASSWORD@10.2.0.8:554/h264Preview_01_sub"
+        retention: { max_age: "14d" }
+  - name: sideeast          # currently unresponsive on the LAN — keep or drop
+    streams:
+      - tier: main
+        url: "rtsp://admin:PASSWORD@10.2.0.9:554/h264Preview_01_main"
+        h265: true
+        retention: { max_age: "14d" }
+      - tier: sub
+        url: "rtsp://admin:PASSWORD@10.2.0.9:554/h264Preview_01_sub"
+        retention: { max_age: "14d" }

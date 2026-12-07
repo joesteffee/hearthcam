@@ -1,0 +1,588 @@
+'use strict';
+/* Hearthcam web UI — vanilla JS, no frameworks, no CDN.
+ * Pages are dispatched on <body data-page="...">: live | history | status | login.
+ * Backend contract (src/web.rs):
+ *   GET /api/cameras                              → [{name, tiers:[{tier,h265}]}]
+ *   GET /api/cameras/{cam}/{tier}/segments?from=&to=  (ms epoch) → [{start_ms,end_ms,path,bytes}]
+ *   GET /api/cameras/{cam}/{tier}/live/playlist   → ~6 most recent segments (same shape)
+ *   GET /segments/{path}                          → segment bytes (video/mp4)
+ *   GET /api/cameras/{cam}/{tier}/download?from=&to=[&remux=1]
+ *   GET /api/status                               → {now_ms, db:{segments,total_bytes}, disk:{...}|null, cameras:[...]}
+ * Auth: cookie session; every POST needs header X-Hearthcam: 1 (CSRF).
+ */
+
+/* ------------------------------------------------------------------ helpers */
+
+const HC = {
+  sleep: (ms) => new Promise((res) => setTimeout(res, ms)),
+
+  async api(url, opts = {}) {
+    const o = { credentials: 'same-origin', ...opts };
+    if (o.method && o.method !== 'GET') {
+      o.headers = Object.assign({ 'X-Hearthcam': '1' }, o.headers || {});
+    }
+    const r = await fetch(url, o);
+    if (r.status === 401) { location.href = '/login'; throw new Error('unauthenticated'); }
+    if (!r.ok) {
+      let msg = '';
+      try { msg = (await r.text()).slice(0, 300); } catch (_) { /* ignore */ }
+      throw new Error(msg || ('HTTP ' + r.status));
+    }
+    return r;
+  },
+
+  async json(url, opts) { return (await HC.api(url, opts)).json(); },
+
+  fmtBytes(n) {
+    if (n == null) return '—';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let v = n, i = 0;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
+  },
+
+  fmtAge(ms) {
+    if (ms == null) return 'never';
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return `${s}s ago`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s ago`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return `${h}h ${m % 60}m ago`;
+    return `${Math.floor(h / 24)}d ago`;
+  },
+
+  fmtClock(ms) { return new Date(ms).toLocaleTimeString(); },
+  fmtDateTime(ms) { return new Date(ms).toLocaleString(); },
+  todayStr() {
+    const d = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  },
+};
+
+/* MSE codec negotiation: recordings are fMP4 (H.264 video + AAC-LC audio).
+ * H.265 tiers get a warning badge; we still try HEVC-in-MP4 last in case the
+ * browser (e.g. Safari) supports it. */
+const CODEC_CANDIDATES = [
+  'video/mp4;codecs="avc1.640028,mp4a.40.2"',
+  'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+  'video/mp4;codecs="avc1,mp4a.40.2"',
+  'video/mp4;codecs="avc1"',
+  'video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+  'video/mp4;codecs="hvc1"',
+  'video/mp4',
+];
+
+function pickMime() {
+  if (!window.MediaSource || typeof MediaSource.isTypeSupported !== 'function') return null;
+  return CODEC_CANDIDATES.find((c) => { try { return MediaSource.isTypeSupported(c); } catch (_) { return false; } }) || null;
+}
+
+/* ------------------------------------------------------- MSE segment player */
+
+/* Serializes ArrayBuffer appends into one SourceBuffer (appendBuffer must not
+ * overlap). Uses SourceBuffer mode 'sequence' so self-contained MP4 segments
+ * with independent timestamps play back-to-back. */
+class SegmentPlayer {
+  constructor(video) {
+    this.video = video;
+    this.ms = null;
+    this.sb = null;
+    this.queue = [];
+    this.busy = false;
+    this.objectUrl = null;
+  }
+
+  async open(mime) {
+    this.reset();
+    this.ms = new MediaSource();
+    this.objectUrl = URL.createObjectURL(this.ms);
+    this.video.src = this.objectUrl;
+    await new Promise((res, rej) => {
+      this.ms.addEventListener('sourceopen', res, { once: true });
+      this.ms.addEventListener('error', () => rej(new Error('MediaSource error')), { once: true });
+    });
+    this.sb = this.ms.addSourceBuffer(mime);
+    this.sb.mode = 'sequence';
+  }
+
+  get ready() { return this.sb && this.ms && this.ms.readyState === 'open'; }
+
+  push(buffer) { this.queue.push(buffer); this.pump(); }
+
+  pump() {
+    if (this.busy || !this.ready || this.queue.length === 0) return;
+    const buf = this.queue.shift();
+    this.busy = true;
+    let err = null;
+    try { this.sb.appendBuffer(buf); } catch (e) { err = e; }
+    if (err) {
+      // Quota / state error: evict old buffered data once, then retry.
+      this.evictOld(60);
+      this.queue.unshift(buf);
+      this.busy = false;
+      if (err.name === 'QuotaExceededError' || err.code === 22) {
+        console.warn('append quota exceeded, evicted old buffer');
+      }
+    }
+    this.waitForUpdate().then(() => { this.busy = false; this.pump(); });
+  }
+
+  waitForUpdate() {
+    return new Promise((res) => {
+      if (!this.sb) return res();
+      const done = () => {
+        this.sb.removeEventListener('updateend', done);
+        this.sb.removeEventListener('error', done);
+        res();
+      };
+      this.sb.addEventListener('updateend', done);
+      this.sb.addEventListener('error', done);
+      // Safety net: some engines fire neither on abort.
+      setTimeout(done, 15000);
+    });
+  }
+
+  evictOld(keepSecs) {
+    try {
+      const b = this.video.buffered;
+      if (!b.length || !this.sb) return;
+      const end = b.end(b.length - 1);
+      const start = b.start(0);
+      if (end - start > keepSecs) this.sb.remove(start, end - keepSecs);
+    } catch (_) { /* remove can throw mid-update; ignore */ }
+  }
+
+  reset() {
+    this.queue.length = 0;
+    this.busy = false;
+    try { if (this.sb && this.ms && this.ms.readyState === 'open') this.ms.endOfStream(); } catch (_) {}
+    try { if (this.objectUrl) URL.revokeObjectURL(this.objectUrl); } catch (_) {}
+    this.objectUrl = null;
+    try { this.video.removeAttribute('src'); this.video.load(); } catch (_) {}
+    this.ms = null;
+    this.sb = null;
+  }
+
+  async fetchSegment(path) {
+    const r = await HC.api('/segments/' + path.split('/').map(encodeURIComponent).join('/'));
+    return r.arrayBuffer();
+  }
+}
+
+/* ------------------------------------------------------------------ live page */
+
+const LIVE_POLL_MS = 4000;
+const LIVE_KEEP_SEC = 90;
+
+class LiveTile {
+  constructor(grid, cam, tier, h265) {
+    this.cam = cam; this.tier = tier; this.h265 = h265;
+    this.seen = new Set();
+    this.player = null;
+
+    const el = document.createElement('div');
+    el.className = 'tile';
+    el.innerHTML = `
+      <div class="tile-media">
+        <video muted playsinline></video>
+        <div class="tile-badges"></div>
+        <div class="tile-status"></div>
+      </div>
+      <div class="tile-bar">
+        <span class="tile-name">${escapeHtml(cam)} / ${escapeHtml(tier)}</span>
+        <button class="btn small mute" type="button" title="Unmute (audio is in the same segment)">🔇 unmute</button>
+      </div>`;
+    grid.appendChild(el);
+    this.el = el;
+    this.video = el.querySelector('video');
+    this.statusEl = el.querySelector('.tile-status');
+
+    if (h265) {
+      const b = document.createElement('span');
+      b.className = 'badge warn';
+      b.textContent = 'H.265 — web playback may need H.264';
+      b.title = 'This tier is flagged h265 in config; browsers generally play H.264 only.';
+      el.querySelector('.tile-badges').appendChild(b);
+    }
+
+    el.querySelector('.mute').addEventListener('click', () => {
+      this.video.muted = !this.video.muted;
+      el.querySelector('.mute').textContent = this.video.muted ? '🔇 unmute' : '🔊 mute';
+      this.video.play().catch(() => {});
+    });
+  }
+
+  setStatus(s) {
+    this.statusEl.textContent = s || '';
+    this.statusEl.hidden = !s;
+  }
+
+  async start() {
+    const mime = pickMime();
+    if (!mime) { this.setStatus('This browser cannot play MP4/MSE video'); return; }
+    this.player = new SegmentPlayer(this.video);
+    try {
+      await this.player.open(mime);
+    } catch (e) {
+      this.setStatus('player error: ' + (e.message || e));
+      return;
+    }
+    this.loop();
+  }
+
+  async loop() {
+    for (;;) {
+      try {
+        const segs = await HC.json(`/api/cameras/${encodeURIComponent(this.cam)}/${encodeURIComponent(this.tier)}/live/playlist`);
+        for (const s of segs) {
+          const key = `${s.start_ms}:${s.end_ms}`;
+          if (this.seen.has(key)) continue;
+          this.seen.add(key);
+          const buf = await this.player.fetchSegment(s.path);
+          this.player.push(buf);
+        }
+        this.player.evictOld(LIVE_KEEP_SEC);
+        this.goLive();
+        this.setStatus('');
+      } catch (e) {
+        this.setStatus(String(e.message || e));
+      }
+      await HC.sleep(LIVE_POLL_MS);
+    }
+  }
+
+  goLive() {
+    const b = this.video.buffered;
+    if (!b.length) return;
+    const end = b.end(b.length - 1);
+    if (this.video.currentTime < end - 3) {
+      this.video.currentTime = Math.max(b.start(0), end - 1);
+    }
+    this.video.play().catch(() => { /* autoplay policy; user gesture (unmute) retries */ });
+  }
+}
+
+async function initLive() {
+  const grid = document.getElementById('grid');
+  const msg = document.getElementById('grid-msg');
+  try {
+    const cams = await HC.json('/api/cameras');
+    if (!cams.length) { msg.textContent = 'No cameras configured.'; return; }
+    let n = 0;
+    for (const cam of cams) {
+      for (const t of cam.tiers || []) {
+        new LiveTile(grid, cam.name, t.tier, !!t.h265).start();
+        n++;
+      }
+    }
+    if (!n) msg.textContent = 'No streams configured.';
+  } catch (e) {
+    msg.textContent = 'Failed to load cameras: ' + (e.message || e);
+  }
+}
+
+/* ------------------------------------------------------------- history page */
+
+const DAY_MS = 86400000;
+const CONTIG_TOLERANCE_MS = 1500;
+
+const hist = {
+  cams: [],
+  segments: [],
+  dayFrom: 0,
+  player: null,
+  seekTo: null, // seconds to seek once appends drain
+};
+
+async function initHistory() {
+  const $ = (id) => document.getElementById(id);
+  hist.player = new SegmentPlayer($('player'));
+
+  try { hist.cams = await HC.json('/api/cameras'); } catch (e) {
+    $('hist-msg').textContent = 'Failed to load cameras: ' + (e.message || e);
+    return;
+  }
+  if (!hist.cams.length) { $('hist-msg').textContent = 'No cameras configured.'; return; }
+
+  const selCam = $('sel-cam'), selTier = $('sel-tier'), dateIn = $('date');
+  for (const c of hist.cams) {
+    const o = document.createElement('option');
+    o.value = c.name; o.textContent = c.name;
+    selCam.appendChild(o);
+  }
+  function fillTiers() {
+    const cam = hist.cams.find((c) => c.name === selCam.value);
+    selTier.innerHTML = '';
+    for (const t of (cam && cam.tiers) || []) {
+      const o = document.createElement('option');
+      o.value = t.tier;
+      o.textContent = t.tier + (t.h265 ? ' (H.265)' : '');
+      selTier.appendChild(o);
+    }
+  }
+  selCam.addEventListener('change', () => { fillTiers(); loadDay(); });
+  selTier.addEventListener('change', loadDay);
+  dateIn.value = HC.todayStr();
+  dateIn.addEventListener('change', loadDay);
+  fillTiers();
+
+  $('btn-load').addEventListener('click', loadDay);
+
+  document.querySelectorAll('.btn.rate').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.querySelectorAll('.btn.rate').forEach((x) => x.classList.remove('active'));
+      b.classList.add('active');
+      $('player').playbackRate = Number(b.dataset.rate);
+    });
+  });
+
+  $('btn-download').addEventListener('click', () => {
+    const q = `from=${hist.dayFrom}&to=${hist.dayFrom + DAY_MS - 1}` +
+      ($('chk-remux').checked ? '&remux=1' : '');
+    location.href = `/api/cameras/${encodeURIComponent(selCam.value)}/${encodeURIComponent(selTier.value)}/download?${q}`;
+  });
+
+  $('timeline').addEventListener('click', onTimelineClick);
+
+  await loadDay();
+}
+
+async function loadDay() {
+  const $ = (id) => document.getElementById(id);
+  const cam = $('sel-cam').value, tier = $('sel-tier').value;
+  if (!cam || !tier) return;
+  const dateStr = $('date').value || HC.todayStr();
+  hist.dayFrom = new Date(dateStr + 'T00:00:00').getTime();
+
+  $('hist-msg').textContent = 'loading…';
+  $('tl-label').textContent = '';
+  try {
+    hist.segments = await HC.json(
+      `/api/cameras/${encodeURIComponent(cam)}/${encodeURIComponent(tier)}/segments` +
+      `?from=${hist.dayFrom}&to=${hist.dayFrom + DAY_MS - 1}`);
+  } catch (e) {
+    hist.segments = [];
+    $('hist-msg').textContent = 'Failed to load segments: ' + (e.message || e);
+    return;
+  }
+  drawTimeline();
+  $('hist-msg').textContent = hist.segments.length
+    ? `${hist.segments.length} segment(s), ${HC.fmtBytes(hist.segments.reduce((a, s) => a + (s.bytes || 0), 0))} total — click the timeline to play.`
+    : 'No recordings for this day.';
+}
+
+function drawTimeline() {
+  const tl = document.getElementById('timeline');
+  const hours = document.getElementById('tl-hours');
+  tl.innerHTML = '';
+  hours.innerHTML = '';
+  const from = hist.dayFrom, span = DAY_MS;
+
+  for (let h = 0; h < 24; h += 3) {
+    const tick = document.createElement('span');
+    tick.style.left = `${(h / 24) * 100}%`;
+    tick.textContent = String(h).padStart(2, '0');
+    hours.appendChild(tick);
+  }
+
+  for (const s of hist.segments) {
+    const a = Math.max(s.start_ms, from);
+    const b = Math.min(s.end_ms, from + span);
+    if (b <= a) continue;
+    const bar = document.createElement('div');
+    bar.className = 'tl-bar';
+    bar.style.left = `${((a - from) / span) * 100}%`;
+    bar.style.width = `${Math.max(0.15, ((b - a) / span) * 100)}%`;
+    bar.title = `${HC.fmtClock(s.start_ms)} – ${HC.fmtClock(s.end_ms)} (${HC.fmtBytes(s.bytes)})`;
+    tl.appendChild(bar);
+  }
+}
+
+function onTimelineClick(ev) {
+  const tl = document.getElementById('timeline');
+  const rect = tl.getBoundingClientRect();
+  if (rect.width === 0) return;
+  const ms = hist.dayFrom + ((ev.clientX - rect.left) / rect.width) * DAY_MS;
+
+  let idx = hist.segments.findIndex((s) => ms >= s.start_ms && ms < s.end_ms);
+  if (idx < 0) {
+    // Nearest segment that started at or before the click.
+    idx = -1;
+    for (let i = 0; i < hist.segments.length; i++) {
+      if (hist.segments[i].start_ms <= ms) idx = i;
+    }
+  }
+  if (idx < 0) { setPlayMsg('No recording at that point.'); return; }
+  playRun(idx, Math.max(ms, hist.segments[idx].start_ms));
+}
+
+/* Play the contiguous run of segments starting at `startIdx`, seeking to
+ * `atMs`. Contiguity: next.start_ms <= prev.end_ms + tolerance. */
+async function playRun(startIdx, atMs) {
+  const $ = (id) => document.getElementById(id);
+  const player = hist.player;
+  const video = $('player');
+  const segs = hist.segments;
+
+  const run = [];
+  for (let i = startIdx; i < segs.length; i++) {
+    if (run.length && segs[i].start_ms > run[run.length - 1].end_ms + CONTIG_TOLERANCE_MS) break;
+    run.push(segs[i]);
+  }
+
+  const mime = pickMime();
+  if (!mime) { setPlayMsg('This browser cannot play MP4/MSE video.'); return; }
+
+  try {
+    await player.open(mime);
+  } catch (e) {
+    setPlayMsg('player error: ' + (e.message || e));
+    return;
+  }
+
+  // Offset (seconds from run start) of the click point.
+  let offsetSec = 0;
+  for (const s of run) {
+    if (atMs >= s.start_ms && atMs < s.end_ms) { offsetSec += (atMs - s.start_ms) / 1000; break; }
+    offsetSec += Math.max(0, s.end_ms - s.start_ms) / 1000;
+  }
+  hist.seekTo = offsetSec;
+
+  setPlayMsg(`playing ${run.length} segment(s) from ${HC.fmtClock(atMs)}…`);
+  for (const s of run) {
+    try {
+      const buf = await player.fetchSegment(s.path);
+      player.push(buf);
+    } catch (e) {
+      setPlayMsg('segment fetch failed: ' + (e.message || e));
+      return;
+    }
+  }
+
+  // Seek once the queue drains and data is buffered.
+  const deadline = Date.now() + 20000;
+  const t = setInterval(() => {
+    if (!player.queue.length && !player.busy && video.buffered.length) {
+      clearInterval(t);
+      try { video.currentTime = Math.min(hist.seekTo, video.buffered.end(video.buffered.length - 1)); } catch (_) {}
+      video.play().catch(() => {});
+      setPlayMsg('');
+    } else if (Date.now() > deadline) {
+      clearInterval(t);
+      setPlayMsg('playback did not start (codec unsupported?).');
+    }
+  }, 100);
+
+  video.onended = () => { /* run finished naturally */ };
+}
+
+function setPlayMsg(s) { document.getElementById('play-msg').textContent = s || ''; }
+
+/* -------------------------------------------------------------- status page */
+
+async function initStatus() {
+  const refresh = async () => {
+    let s;
+    try { s = await HC.json('/api/status'); } catch (e) {
+      document.getElementById('status-meta').textContent = 'failed: ' + (e.message || e);
+      return;
+    }
+    document.getElementById('status-meta').textContent =
+      `updated ${HC.fmtClock(s.now_ms)} (server time ${s.generated_at || '—'}) · auto-refresh 10s`;
+
+    document.getElementById('db-stats').textContent =
+      `${s.db.segments} segments indexed · ${HC.fmtBytes(s.db.total_bytes)} recorded`;
+
+    const fill = document.getElementById('diskbar-fill');
+    const label = document.getElementById('disk-label');
+    const wmLow = document.getElementById('wm-low');
+    const wmHigh = document.getElementById('wm-high');
+    if (s.disk) {
+      const frac = s.disk.used_fraction || 0;
+      fill.style.width = `${Math.min(100, frac * 100)}%`;
+      fill.className = 'diskbar-fill ' + (frac >= s.high_watermark ? 'red' : frac >= s.low_watermark ? 'amber' : 'green');
+      wmLow.style.left = `${s.low_watermark * 100}%`;
+      wmHigh.style.left = `${s.high_watermark * 100}%`;
+      label.textContent =
+        `${HC.fmtBytes(s.disk.used_bytes)} used of ${HC.fmtBytes(s.disk.total_bytes)} ` +
+        `(${(frac * 100).toFixed(1)}%) · ${HC.fmtBytes(s.disk.avail_bytes)} free · ` +
+        `retention deletes oldest-first above ${(s.high_watermark * 100).toFixed(0)}%, down to ${(s.low_watermark * 100).toFixed(0)}%`;
+    } else {
+      fill.style.width = '0%';
+      label.textContent = 'disk usage unavailable (recordings root not readable?)';
+    }
+
+    const rows = document.getElementById('cam-rows');
+    rows.innerHTML = '';
+    for (const cam of s.cameras || []) {
+      for (const t of cam.tiers || []) {
+        const tr = document.createElement('tr');
+        const age = t.age_ms;
+        const cls = age == null ? 'red' : age < 60000 ? 'green' : age < 300000 ? 'amber' : 'red';
+        tr.innerHTML =
+          `<td>${escapeHtml(cam.name)}</td><td>${escapeHtml(t.tier)}</td>` +
+          `<td>${age == null ? 'never' : HC.fmtDateTime(t.last_segment_ms)}</td>` +
+          `<td><span class="dot ${cls}"></span> ${HC.fmtAge(age)}</td>`;
+        rows.appendChild(tr);
+      }
+    }
+    if (!(s.cameras || []).length) {
+      rows.innerHTML = '<tr><td colspan="4" class="muted">no cameras configured</td></tr>';
+    }
+  };
+  refresh();
+  setInterval(refresh, 10000);
+}
+
+/* --------------------------------------------------------------- login page */
+
+async function initLogin() {
+  const form = document.getElementById('login-form');
+  const err = document.getElementById('login-error');
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    err.hidden = true;
+    const password = document.getElementById('password').value;
+    try {
+      // POST /login sets the session cookie and 303-redirects to /; fetch
+      // follows the redirect, so a 2xx response means success.
+      await HC.api('/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      location.href = '/';
+    } catch (e) {
+      err.textContent = String(e.message || e);
+      err.hidden = false;
+    }
+  });
+}
+
+/* ------------------------------------------------------------------- shared */
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+const logoutBtn = document.getElementById('logout');
+if (logoutBtn) {
+  logoutBtn.addEventListener('click', async () => {
+    try { await HC.api('/logout', { method: 'POST' }); } catch (_) { /* already gone */ }
+    location.href = '/login';
+  });
+}
+
+const page = document.body.dataset.page;
+try {
+  if (page === 'live') initLive();
+  else if (page === 'history') initHistory();
+  else if (page === 'status') initStatus();
+  else if (page === 'login') initLogin();
+} catch (e) {
+  console.error(e);
+}

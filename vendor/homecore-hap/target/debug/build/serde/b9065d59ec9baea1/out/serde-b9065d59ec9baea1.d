@@ -1,0 +1,14 @@
+/home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/b9065d59ec9baea1/out/serde-b9065d59ec9baea1.d: /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/450c52c7ee7b70ee/out/private.rs
+
+/home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/b9065d59ec9baea1/out/libserde-b9065d59ec9baea1.rlib: /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/450c52c7ee7b70ee/out/private.rs
+
+/home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/b9065d59ec9baea1/out/libserde-b9065d59ec9baea1.rmeta: /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/450c52c7ee7b70ee/out/private.rs
+
+/home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs:
+/home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs:
+/home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs:
+/home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs:
+/home/herdr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs:
+/home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/450c52c7ee7b70ee/out/private.rs:
+
+# env-dep:OUT_DIR=/home/herdr/projects/hearthcam/vendor/homecore-hap/target/debug/build/serde/450c52c7ee7b70ee/out

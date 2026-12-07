@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hearthcam — Sign in</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-page="login">
+  <main class="center">
+    <form id="login-form" class="card" autocomplete="off">
+      <h1>🔥 Hearthcam</h1>
+      <p class="muted">Admin sign in</p>
+      <input id="password" type="password" name="password" placeholder="Password"
+             autocomplete="current-password" required autofocus>
+      <button class="btn primary" type="submit">Sign in</button>
+      <p id="login-error" class="error" hidden></p>
+    </form>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

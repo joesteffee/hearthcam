@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hearthcam — Status</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-page="status">
+  <header class="topbar">
+    <span class="brand">🔥 Hearthcam</span>
+    <nav>
+      <a href="/">Live</a>
+      <a href="/history">History</a>
+      <a href="/status" class="active">Status</a>
+      <button id="logout" class="btn ghost" type="button">Log out</button>
+    </nav>
+  </header>
+  <main>
+    <h1>Status</h1>
+    <p class="muted" id="status-meta">loading…</p>
+
+    <section class="card">
+      <h2>Recordings disk</h2>
+      <div class="diskbar-wrap">
+        <div class="diskbar" id="diskbar">
+          <div class="diskbar-fill" id="diskbar-fill"></div>
+          <div class="wm-marker low" id="wm-low" title="low watermark"></div>
+          <div class="wm-marker high" id="wm-high" title="high watermark"></div>
+        </div>
+      </div>
+      <p id="disk-label" class="muted"></p>
+    </section>
+
+    <section class="card">
+      <h2>Segment database</h2>
+      <p id="db-stats"></p>
+    </section>
+
+    <section class="card">
+      <h2>Cameras</h2>
+      <table class="status-table">
+        <thead><tr><th>Camera</th><th>Tier</th><th>Last segment</th><th>Freshness</th></tr></thead>
+        <tbody id="cam-rows"></tbody>
+      </table>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>hearthcam</Name>
+  <Repository>ghcr.io/joesteffee/hearthcam:latest</Repository>
+  <Registry>https://ghcr.io/joesteffee/hearthcam</Registry>
+  <Network>br0.2</Network>
+  <MyIP/>
+  <MyMAC/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Project>https://github.com/joesteffee/hearthcam</Project>
+  <ReadMe>https://raw.githubusercontent.com/joesteffee/hearthcam/main/README.md</ReadMe>
+  <Overview>Hearthcam is a Rust NVR + Apple HomeKit camera server: records RTSP streams to segmented fMP4 on disk with tiered capacity-based retention, exposes every camera as a HomeKit camera (live video + listen-in audio, H.265 transcoded to H.264), serves a web UI (live grid, history timeline, downloads), and restreams any camera/tier over RTSP. Replaces Scrypted on the same recording drive. Requires the cameras reachable from the container network (br0.2 here) and a hearthcam.yaml mounted at /etc/hearthcam/hearthcam.yaml.</Overview>
+  <Category>HomeAutomation:MediaApp:</Category>
+  <WebUI>http://[IP]:[PORT:3000]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/joesteffee/hearthcam/main/templates/hearthcam.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/joesteffee/hearthcam/main/icon.png</Icon>
+  <ExtraParams>--restart=unless-stopped --gpus=all</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>Cameras reachable from the br0.2 container network; mDNS (UDP 5353) must be allowed for HomeKit discovery; a hearthcam.yaml config mounted read-only at /etc/hearthcam/hearthcam.yaml (start from hearthcam.example.yaml in the repository); recordings mount on the same drive Scrypted used (/mnt/disks/SEC_CAMERAS). --gpus=all is used for NVENC transcode of H.265 cameras; with transcode.engine=cpu the container also runs without GPUs (drop --gpus=all then).</Requires>
+  <Changes>2026-12-05 Initial release: RTSP recorders (segmented MP4, tiered retention), HomeKit camera accessories (single or per-camera topology), RTSP restream, web UI (live grid, history, downloads), SQLite segment index, GHCR image with NVENC/NVDEC ffmpeg.</Changes>
+  <Date>2026-12-05</Date>
+  <MinVer>6.10</MinVer>
+  <License>MIT</License>
+  <ExtraSearchTerms>nvr camera rtsp homekit homekit secure video recording cctv restream</ExtraSearchTerms>
+  <Config Name="WebUI" Target="3000" Default="3000" Mode="tcp" Description="Web UI + API port (live grid, history, downloads, status)." Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <Config Name="HomeKit" Target="51830" Default="51830" Mode="tcp" Description="HomeKit accessory port. Must match homekit.port in hearthcam.yaml. mDNS discovery uses UDP 5353 on the same network." Type="Port" Display="always" Required="true" Mask="false">51830</Config>
+  <Config Name="RTSP restream" Target="8554" Default="8554" Mode="tcp" Description="RTSP restream port: rtsp://&lt;host&gt;:8554/&lt;camera&gt;/&lt;tier&gt;. Enable with restream.enabled in hearthcam.yaml." Type="Port" Display="always" Required="false" Mask="false">8554</Config>
+  <Config Name="Traefik LB" Target="traefik.http.services.hearthcam.loadbalancer.server.port" Default="" Mode="" Description="Traefik service port label — required when Traefik routes by container name (*.int.somewhat.me style setups)." Type="Label" Display="always" Required="false" Mask="false">3000</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/cache/appdata/hearthcam" Mode="rw" Description="Writable data directory: SQLite segment index, HomeKit pairing store, session key, admin user file." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/hearthcam</Config>
+  <Config Name="Recordings" Target="/recordings" Default="/mnt/disks/SEC_CAMERAS" Mode="rw" Description="Recording root. Point at the same disk Scrypted used (e.g. /mnt/disks/SEC_CAMERAS). Capacity-based retention deletes oldest segments when the high watermark is crossed." Type="Path" Display="always" Required="true" Mask="false">/mnt/disks/SEC_CAMERAS</Config>
+  <Config Name="Config file" Target="/etc/hearthcam/hearthcam.yaml" Default="/mnt/cache/appdata/hearthcam/hearthcam.yaml" Mode="ro" Description="hearthcam.yaml configuration file, mounted read-only. Contains camera RTSP URLs with credentials — chmod 600, never commit. Start from hearthcam.example.yaml." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/hearthcam/hearthcam.yaml</Config>
+  <Config Name="Admin password" Target="HEARTHCAM_ADMIN_PASSWORD" Default="" Mode="" Description="Web UI admin password (first boot). Hashed to appdata/users.toml on startup; afterwards you can switch to HEARTHCAM_ADMIN_PASSWORD_HASH (argon2 PHC)." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Admin password hash" Target="HEARTHCAM_ADMIN_PASSWORD_HASH" Default="" Mode="" Description="Argon2 PHC hash of the web UI admin password. Takes precedence over HEARTHCAM_ADMIN_PASSWORD. Generate with: ffmpeg -f lavfi -i anullsrc -t 1 -f null - 2&gt;&amp;1 | argon2 ... or use any argon2id tooling." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Timezone" Target="TZ" Default="" Mode="" Description="Timezone for logs and retention display, e.g. America/Los_Angeles." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Log level" Target="RUST_LOG" Default="info" Mode="" Description="tracing log level: error, warn, info, debug, trace." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
+  <Config Name="HOME" Target="HOME" Default="/data" Mode="" Description="Writable home directory for the container process." Type="Variable" Display="advanced" Required="false" Mask="false">/data</Config>
+</Container>

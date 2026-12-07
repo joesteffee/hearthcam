@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hearthcam — History</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-page="history">
+  <header class="topbar">
+    <span class="brand">🔥 Hearthcam</span>
+    <nav>
+      <a href="/">Live</a>
+      <a href="/history" class="active">History</a>
+      <a href="/status">Status</a>
+      <button id="logout" class="btn ghost" type="button">Log out</button>
+    </nav>
+  </header>
+  <main>
+    <section class="controls">
+      <label>Camera
+        <select id="sel-cam"></select>
+      </label>
+      <label>Tier
+        <select id="sel-tier"></select>
+      </label>
+      <label>Date
+        <input id="date" type="date">
+      </label>
+      <button id="btn-load" class="btn" type="button">Load</button>
+      <span class="spacer"></span>
+      <label class="inline"><input id="chk-remux" type="checkbox"> remux (ffmpeg fast-start)</label>
+      <button id="btn-download" class="btn" type="button">⬇ Download day</button>
+    </section>
+
+    <section class="player-wrap">
+      <video id="player" controls playsinline muted></video>
+      <div class="rate-row">
+        <span class="muted">Speed</span>
+        <button class="btn rate active" data-rate="1" type="button">1×</button>
+        <button class="btn rate" data-rate="2" type="button">2×</button>
+        <button class="btn rate" data-rate="4" type="button">4×</button>
+        <span id="play-msg" class="muted"></span>
+      </div>
+    </section>
+
+    <section>
+      <h2>Timeline <span id="tl-label" class="muted"></span></h2>
+      <div id="timeline" class="timeline" title="Click to play from here"></div>
+      <div class="tl-hours" id="tl-hours"></div>
+      <p id="hist-msg" class="muted"></p>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
