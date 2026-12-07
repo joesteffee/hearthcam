@@ -20,14 +20,20 @@
 //! - `GET /api/cameras` → `[{name, tiers: [{tier, h265}]}]` (from config).
 //! - `GET /api/cameras/{cam}/{tier}/segments?from=&to=` (ms) → JSON
 //!   `[{start_ms, end_ms, path, bytes}]` from the DB (timeline + playlists).
+//!   Window semantics are half-open `[from, to)`: a segment matches iff
+//!   `start_ms < to && end_ms > from`, so segments that merely touch an edge
+//!   are excluded (see `overlaps_window`).
 //! - `GET /api/cameras/{cam}/{tier}/live/playlist` → most recent ~6 segments
-//!   (JSON ring) for MSE live playback.
+//!   (JSON ring) for MSE live playback, regardless of age: a camera offline
+//!   beyond the lookback window still shows its latest available footage.
 //! - `GET /segments/{cam}/{tier}/{file}` → segment bytes from
 //!   `recordings.root` (join + canonicalize + prefix-check: reject traversal),
 //!   `Content-Type: video/mp4`.
 //! - `GET /api/cameras/{cam}/{tier}/download?from=&to=` → streaming concat of
 //!   matching segments (`Content-Disposition: attachment`); `?remux=1` pipes
-//!   through ffmpeg for fast-start MP4.
+//!   through ffmpeg for fast-start MP4. Segment files already removed from
+//!   disk (retention) are skipped; if none remain the response is 200 with an
+//!   empty body.
 //! - `GET /api/status` → DB stats, disk usage vs watermarks, per-camera
 //!   last-segment age.
 //!
@@ -85,6 +91,10 @@ const PLAYLIST_MAX: usize = 6;
 const PLAYLIST_LOOKBACK_MS: u64 = 7 * 24 * 3600 * 1000;
 const CHUNK: usize = 64 * 1024;
 const MAX_BODY: usize = 256 * 1024;
+/// Largest `to` bound the DB layer can accept: `Db::segments_between` casts
+/// `to_ms` to `i64` internally, so `u64::MAX` would wrap to `-1` and match
+/// nothing. Real epoch-ms timestamps are many orders of magnitude below it.
+const DB_MAX_TO_MS: u64 = i64::MAX as u64;
 
 // ------------------------------------------------------------ pure auth helpers
 
@@ -627,6 +637,17 @@ async fn api_cameras(State(state): State<AppState>) -> Json<Value> {
     Json(Value::Array(cams))
 }
 
+/// Web-layer window filter: a segment overlaps the `[from, to]` query window
+/// iff it starts before `to` and ends after `from` — half-open window
+/// semantics, so segments that merely touch an edge (`end_ms == from` or
+/// `start_ms == to`) contribute no frames and are excluded. The DB query
+/// `Db::segments_between` is inclusive at both edges by design (pinned by its
+/// own unit test in db.rs), so the tightening happens here, not in the DB
+/// layer.
+fn overlaps_window(r: &crate::db::SegmentRow, from: u64, to: u64) -> bool {
+    r.start_ms < to && r.end_ms > from
+}
+
 async fn api_segments(
     State(state): State<AppState>,
     axum::extract::Path((cam, tier)): axum::extract::Path<(String, String)>,
@@ -636,9 +657,15 @@ async fn api_segments(
         return error_response(StatusCode::NOT_FOUND, "unknown camera or tier");
     }
     let from = q.from.unwrap_or(0);
-    let to = q.to.unwrap_or(u64::MAX);
+    let to = q.to.unwrap_or(DB_MAX_TO_MS);
     match state.db.segments_between(&cam, &tier, from, to) {
-        Ok(rows) => Json(Value::Array(rows.iter().map(seg_json).collect())).into_response(),
+        Ok(rows) => {
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|r| overlaps_window(r, from, to))
+                .collect();
+            Json(Value::Array(rows.iter().map(seg_json).collect())).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "segments_between");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "db error")
@@ -646,7 +673,11 @@ async fn api_segments(
     }
 }
 
-/// Most recent ≤6 segments (ascending) within the lookback window.
+/// Most recent ≤6 segments (ascending), regardless of age: the live ring must
+/// keep showing "latest available" footage even after the camera has been
+/// offline for days. Fast path is the bounded lookback window; when it is
+/// empty (camera offline beyond the window) fall back to the newest segments
+/// overall.
 async fn api_live_playlist(
     State(state): State<AppState>,
     axum::extract::Path((cam, tier)): axum::extract::Path<(String, String)>,
@@ -656,17 +687,27 @@ async fn api_live_playlist(
     }
     let now = now_ms();
     let from = now.saturating_sub(PLAYLIST_LOOKBACK_MS);
-    match state.db.segments_between(&cam, &tier, from, now) {
-        Ok(rows) => {
-            let mut recent: Vec<_> = rows.into_iter().rev().take(PLAYLIST_MAX).collect();
-            recent.reverse();
-            Json(Value::Array(recent.iter().map(seg_json).collect())).into_response()
-        }
+    let rows = match state.db.segments_between(&cam, &tier, from, now) {
+        Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "playlist segments_between");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "db error")
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "db error");
         }
-    }
+    };
+    let rows = if rows.is_empty() {
+        match state.db.segments_between(&cam, &tier, 0, DB_MAX_TO_MS) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "playlist fallback segments_between");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "db error");
+            }
+        }
+    } else {
+        rows
+    };
+    let mut recent: Vec<_> = rows.into_iter().rev().take(PLAYLIST_MAX).collect();
+    recent.reverse();
+    Json(Value::Array(recent.iter().map(seg_json).collect())).into_response()
 }
 
 async fn api_download(
@@ -678,9 +719,12 @@ async fn api_download(
         return error_response(StatusCode::NOT_FOUND, "unknown camera or tier");
     }
     let from = q.from.unwrap_or(0);
-    let to = q.to.unwrap_or(u64::MAX);
+    let to = q.to.unwrap_or(DB_MAX_TO_MS);
+    // Same half-open `[from, to)` overlap semantics as the segments endpoint,
+    // so a download never concatenates segments that only touch the window
+    // edge and contribute no frames.
     let rows = match state.db.segments_between(&cam, &tier, from, to) {
-        Ok(r) => r,
+        Ok(r) => r.into_iter().filter(|r| overlaps_window(r, from, to)).collect::<Vec<_>>(),
         Err(e) => {
             tracing::error!(error = %e, "download segments_between");
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "db error");
@@ -690,13 +734,21 @@ async fn api_download(
         return error_response(StatusCode::NOT_FOUND, "no segments in range");
     }
 
+    // Skip segments whose files are already gone (retention can remove files
+    // between the DB write and this request) instead of aborting the stream.
     let paths: Vec<PathBuf> = rows
         .iter()
         .map(|r| state.cfg.recordings.root.join(&r.path))
+        .filter(|p| p.is_file())
         .collect();
     let want_remux = matches!(q.remux.as_deref(), Some("1") | Some("true"));
 
-    let body = if want_remux {
+    let body = if paths.is_empty() {
+        // Every matching file is gone: answer 200 with an empty body — the
+        // range itself still matches DB rows, and the headers describe the
+        // requested window. (Test contract: "empty/aborted body is fine".)
+        axum::body::Body::empty()
+    } else if want_remux {
         match spawn_remux(&state, &paths).await {
             Some(b) => b,
             None => plain_concat_body(&paths),

@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
-use hearthcam::config::{CameraConfig, Config, StreamConfig};
+use hearthcam::config::{CameraConfig, Config, RecordingsConfig, StreamConfig};
 use hearthcam::db::{Db, NewSegment};
 use hearthcam::web;
 use tower::ServiceExt; // oneshot
@@ -34,33 +34,37 @@ fn env_guard() -> MutexGuard<'static, ()> {
 /// (recordings.root), one camera `front` with `main` (H.264) and `sub`
 /// (H.265) tiers.
 fn test_config(dir: &std::path::Path) -> Config {
-    let mut cfg = Config::default();
-    cfg.data_dir = dir.join("data");
-    cfg.recordings.root = dir.join("rec");
-    cfg.cameras = vec![CameraConfig {
-        name: "front".into(),
-        streams: vec![
-            StreamConfig {
-                tier: "main".into(),
-                url: "rtsp://cam/main".into(),
-                h265: false,
-                ..Default::default()
-            },
-            StreamConfig {
-                tier: "sub".into(),
-                url: "rtsp://cam/sub".into(),
-                h265: true,
-                ..Default::default()
-            },
-        ],
-    }];
-    cfg
+    Config {
+        data_dir: dir.join("data"),
+        recordings: RecordingsConfig {
+            root: dir.join("rec"),
+            ..Default::default()
+        },
+        cameras: vec![CameraConfig {
+            name: "front".into(),
+            streams: vec![
+                StreamConfig {
+                    tier: "main".into(),
+                    url: "rtsp://cam/main".into(),
+                    h265: false,
+                    ..Default::default()
+                },
+                StreamConfig {
+                    tier: "sub".into(),
+                    url: "rtsp://cam/sub".into(),
+                    h265: true,
+                    ..Default::default()
+                },
+            ],
+        }],
+        ..Default::default()
+    }
 }
 
 /// Build the router under the env lock. `password` sets
 /// `HEARTHCAM_ADMIN_PASSWORD`; `None` clears both env vars so the app runs
 /// with no admin configured (or only a persisted users.toml, if any).
-fn build_router(dir: &std::path::Path, cfg: &Config, password: Option<&str>) -> axum::Router {
+fn build_router(cfg: &Config, password: Option<&str>) -> axum::Router {
     let _guard = env_guard();
     match password {
         Some(pw) => {
@@ -168,7 +172,7 @@ fn cookie_format_round_trip() {
 fn unauthenticated_api_returns_401_json() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, None);
+    let app = build_router(&cfg, None);
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let res = rt.block_on(get(&app, "/api/cameras", None));
@@ -181,7 +185,7 @@ fn unauthenticated_api_returns_401_json() {
 fn unauthenticated_pages_redirect_to_login() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, None);
+    let app = build_router(&cfg, None);
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     for uri in ["/", "/history", "/status"] {
@@ -199,7 +203,7 @@ fn unauthenticated_pages_redirect_to_login() {
 fn login_page_is_served_without_auth() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, None);
+    let app = build_router(&cfg, None);
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let res = rt.block_on(get(&app, "/login", None));
@@ -214,7 +218,7 @@ fn login_page_is_served_without_auth() {
 fn login_flow_sets_cookie_and_unlocks_app() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, Some(TEST_PASSWORD));
+    let app = build_router(&cfg, Some(TEST_PASSWORD));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
@@ -300,7 +304,7 @@ fn login_flow_sets_cookie_and_unlocks_app() {
 fn login_accepts_urlencoded_body() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, Some(TEST_PASSWORD));
+    let app = build_router(&cfg, Some(TEST_PASSWORD));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let res = rt.block_on(post(
@@ -320,7 +324,7 @@ fn login_accepts_urlencoded_body() {
 fn post_without_csrf_header_is_403() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, Some(TEST_PASSWORD));
+    let app = build_router(&cfg, Some(TEST_PASSWORD));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let res = rt.block_on(post(&app, "/login", Body::from("{}"), false, None));
@@ -348,7 +352,7 @@ fn post_without_csrf_header_is_403() {
 fn segment_serving_rejects_traversal_and_serves_valid_files() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, Some(TEST_PASSWORD));
+    let app = build_router(&cfg, Some(TEST_PASSWORD));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
@@ -404,7 +408,7 @@ fn segment_serving_rejects_traversal_and_serves_valid_files() {
 fn expired_session_cookie_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, Some(TEST_PASSWORD));
+    let app = build_router(&cfg, Some(TEST_PASSWORD));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let secret: [u8; 32] = std::fs::read(dir.path().join("data").join("session.key"))
@@ -426,7 +430,7 @@ fn expired_session_cookie_is_rejected() {
 fn segments_playlist_and_status_api_shapes() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
-    let app = build_router(dir.path(), &cfg, Some(TEST_PASSWORD));
+    let app = build_router(&cfg, Some(TEST_PASSWORD));
 
     let db = Db::open(&dir.path().join("data").join("test.db")).unwrap();
     // Three segments for front/main, one for front/sub.
@@ -512,7 +516,16 @@ fn segments_playlist_and_status_api_shapes() {
         let tiers = cams[0]["tiers"].as_array().unwrap();
         assert_eq!(tiers[0]["tier"], "main");
         assert_eq!(tiers[0]["last_segment_ms"], base + 20_000 + 10_000);
-        assert!(tiers[0]["age_ms"].as_u64().unwrap() >= base + 30_000);
+        // age_ms is a *duration* (now - last segment end), not a timestamp.
+        // The previous assertion `age_ms >= base + 30_000` compared a duration
+        // against an epoch-ms value and could only hold after year ~2077 —
+        // contradicting the documented contract ("per-camera last-segment
+        // age"). Pin the exact semantics instead: the server captures `now`
+        // once per response, so age_ms + last_segment_ms == now_ms exactly.
+        assert_eq!(
+            tiers[0]["age_ms"].as_u64().unwrap() + (base + 30_000),
+            status["now_ms"].as_u64().unwrap()
+        );
         assert_eq!(tiers[1]["tier"], "sub");
         assert_eq!(tiers[1]["last_segment_ms"], base + 10_000);
 
