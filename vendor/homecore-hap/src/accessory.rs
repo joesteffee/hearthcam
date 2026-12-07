@@ -36,6 +36,10 @@ pub enum HapAccessoryType {
     Lock,
     /// HAP `SecuritySystem` service — maps alarm / security panel entities.
     SecuritySystem,
+    /// hearthcam: HAP `CameraRTPStreamManagement` service (0x110) — carries
+    /// the six camera stream characteristics. Added by the hearthcam fork;
+    /// upstream homecore-hap 0.1.0-alpha.0 has no camera support.
+    Camera,
 }
 
 impl HapAccessoryType {
@@ -52,6 +56,8 @@ impl HapAccessoryType {
         HapAccessoryType::Door,
         HapAccessoryType::Lock,
         HapAccessoryType::SecuritySystem,
+        // hearthcam: camera service added to the catalogue.
+        HapAccessoryType::Camera,
     ];
 }
 
@@ -87,6 +93,20 @@ pub enum HapCharacteristic {
     LockTargetState,
     /// `SecuritySystemCurrentState` (uint8, HAP §9.97).
     SecuritySystemCurrentState,
+    // hearthcam: camera RTP stream management characteristics (service
+    // 0x110). TLV8 payloads travel as `HapCharacteristicValue::Raw`.
+    /// `SupportedVideoStreamConfiguration` (0x114, tlv8, pr).
+    SupportedVideoStreamConfiguration,
+    /// `SupportedAudioStreamConfiguration` (0x115, tlv8, pr).
+    SupportedAudioStreamConfiguration,
+    /// `SupportedRTPConfiguration` (0x116, tlv8, pr).
+    SupportedRTPConfiguration,
+    /// `SelectedRTPStreamConfiguration` (0x117, tlv8, pr+pw).
+    SelectedRTPStreamConfiguration,
+    /// `SetupEndpoints` (0x118, tlv8, pr+pw).
+    SetupEndpoints,
+    /// `StreamingStatus` (0x120, tlv8, pr+ev).
+    StreamingStatus,
 }
 
 /// Typed value carried by a HAP characteristic update.
@@ -95,6 +115,10 @@ pub enum HapCharacteristicValue {
     Bool(bool),
     UInt8(u8),
     Float(f64),
+    /// hearthcam: raw TLV8 bytes for camera characteristics (0x114–0x118,
+    /// 0x120). The server serialises this as a base64 string (HAP+JSON
+    /// `tlv8` format); serde form is only used in tests.
+    Raw(Vec<u8>),
 }
 
 #[cfg(test)]
@@ -102,8 +126,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_11_accessory_types_defined() {
-        assert_eq!(HapAccessoryType::ALL.len(), 11);
+    fn all_accessory_types_defined() {
+        // hearthcam: 12 now (Camera added to the upstream 11).
+        assert_eq!(HapAccessoryType::ALL.len(), 12);
         // Spot-check each variant is present.
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Lightbulb));
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Switch));
@@ -116,6 +141,8 @@ mod tests {
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Door));
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Lock));
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::SecuritySystem));
+        // hearthcam:
+        assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Camera));
     }
 
     #[test]

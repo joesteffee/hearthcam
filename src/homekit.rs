@@ -1,44 +1,74 @@
 //! HomeKit camera accessory — the vendored `homecore-hap` fork
-//! (`vendor/homecore-hap/`) extended with CameraRTPStreaming (service 0x118),
-//! CameraControl (0x117), VideoSink (0x7B), and per-session SRTP; plus the
-//! hearthcam wiring that feeds it from the tap hub.
+//! (`vendor/homecore-hap/`) extended with the Camera RTP Stream Management
+//! service (0x110), its six tlv8 characteristics (0x114–0x118, 0x120), and
+//! per-session SRTP (AES_CM_128_HMAC_SHA1_80); plus the hearthcam wiring
+//! that feeds it from the tap hub. See `docs/spike-runbook.md` for the full
+//! spec citations, TLV layouts, and the user-side spike procedure.
 //!
 //! Topology is config-gated (`homekit.mode`):
-//! - `"single"` (preferred): ONE accessory exposing up to 8 CameraRTPStreaming
-//!   services. Spike-gated: the Home app may refuse multiple camera services
-//!   on one accessory — the iPhone pairing test decides; `"per-camera"` is the
-//!   fallback (one accessory per camera, own identifier + setup code, shared
-//!   pairing-store directory).
-//! - `homekit.only` restricts exposure to one camera (spike runs).
+//! - `"single"` (preferred): ONE accessory exposing up to
+//!   [`hapcam::MAX_CAMERAS_PER_ACCESSORY`] camera services. Spike-gated: the
+//!   Home app may refuse multiple camera services on one accessory — the
+//!   iPhone pairing test decides; `"per-camera"` is the fallback.
+//! - `"per-camera"`: one accessory per camera (own instance name, pairing
+//!   store `<data_dir>/homekit/pairings-<slug>.json`, own setup code, own
+//!   mDNS instance, port `cfg.port + index`).
+//! - `homekit.only` restricts exposure to one camera (spike runs — required
+//!   while `TapHub` frames carry no camera key).
 //!
-//! Video path: subscribe to the [`crate::tap::TapHub`], filter frames for the
-//! target (camera, tier), packetize H.264 with [`crate::rtp`]. For `h265: true`
-//! streams, spawn an ffmpeg transcode subprocess (input: raw H.265 Annex-B via
-//! `-f hevc` pipe; output: H.264 via `h264_nvenc` or `libx264` per
-//! `transcode.engine`; GPU never a hard dependency). Audio (AAC-LC 16kHz mono)
-//! rides the same tap frames; transcode via ffmpeg when the source format
-//! doesn't conform.
+//! Video path: subscribe to the [`crate::tap::TapHub`], group `TapFrame`
+//! NALs into access units by PTS, packetize with [`crate::rtp`] (FU-A), and
+//! SRTP-encrypt per session ([`hapcam`]). For `h265: true` streams the NALs
+//! go through an ffmpeg transcode subprocess (HEVC Annex-B in → H.264 out,
+//! `h264_nvenc` when available per `transcode.engine`, else libx264 with
+//! zerolatency tuning). Audio (AAC-LC 16 kHz mono) rides the same tap
+//! frames, RFC 3640 AAC-hbr framed ([`hapcam::aac_au_to_rtp_payload`]).
 //!
 //! Pairing store: `<data_dir>/homekit/pairings.json` (fork's PairingStore).
 //! Setup code(s) printed once at startup. mDNS via the fork's advertiser
-//! (LAN IP detection like hearthwise) unless `homekit.advertise: false`.
-//!
-//! NOTE: exact RTP payload types, AVCC vs Annex-B packaging, sync source, and
-//! the HAP camera session flow (how the controller receives RTP) MUST be
-//! verified against the HAP spec + a reference implementation
-//! (homebridge-camera-ffmpeg) during the Phase 1 spike — this module is
-//! written against the spec as best understood; the spike validates.
+//! (LAN IP detection) unless `homekit.advertise: false`.
 
+// hearthcam: `#[path]` keeps hapcam.rs at the src/ top level (a bare
+// `mod hapcam;` inside src/homekit.rs would resolve to src/homekit/hapcam.rs).
+#[path = "hapcam.rs"]
+mod hapcam;
+
+// Re-export the pure helpers + the service factory so integration tests
+// (tests/homekit.rs) can exercise them without network/hardware.
+pub use hapcam::{
+    AUDIO_CLOCK, DEFAULT_AUDIO_PT, DEFAULT_MAX_MTU, DEFAULT_VIDEO_PT, MAX_AU_NALS,
+    MAX_CAMERAS_PER_ACCESSORY, SESSION_TIMEOUT, VIDEO_CLOCK, annexb_split, aac_au_to_rtp_payload,
+    avcc_to_annexb, camera_service, camera_slug, encode_streaming_status, encode_supported_audio,
+    encode_supported_rtp, encode_supported_video, needs_transcode, next_free_ts, rtp_ts,
+    select_cameras, select_encoder, transcode_args,
+};
+
+use std::net::UdpSocket;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
+use homecore::entity::EntityId;
+use homecore_hap::bridge::HapService;
+use homecore_hap::{
+    HapBridge, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsAdvertiser,
+    MdnsSdAdvertiser, NullAdvertiser, PairingStore, PairingStoreProvisioning, start_server,
+};
+use tracing::{info, warn};
 
 use crate::config::{CameraConfig, HomekitConfig, TranscodeConfig};
 use crate::tap::TapHub;
+use crate::TapFrame;
 use crate::ShutdownRx;
 
+/// Nominal frame rate used for free-running RTP timestamps on the transcoded
+/// video path (no source PTS available). 30 fps → 3000 ticks at 90 kHz.
+const TRANSCODE_FPS: u8 = 30;
+
 /// Run the HomeKit accessory server until shutdown. `tokio::spawn` once
-/// (when `homekit.enabled`).
+/// (when `homekit.enabled`). Signature is the immutable public entry point
+/// called from `src/main.rs`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_homekit(
     cfg: HomekitConfig,
@@ -49,6 +79,312 @@ pub async fn run_homekit(
     data_dir: PathBuf,
     shutdown: ShutdownRx,
 ) -> Result<()> {
-    let _ = (cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown);
-    todo!("homekit::run_homekit")
+    let total = cameras.len();
+    let cameras = hapcam::select_cameras(&cameras, cfg.only.as_deref());
+    if cameras.is_empty() {
+        warn!(
+            only = cfg.only.as_deref().unwrap_or("<none>"),
+            configured = total,
+            "homekit: no cameras match the filter — HomeKit disabled"
+        );
+        return Ok(());
+    }
+    match cfg.mode.as_str() {
+        "single" => {
+            run_single(cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown).await
+        }
+        "per-camera" => {
+            run_per_camera(cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown).await
+        }
+        other => bail!(
+            "homekit.mode must be \"single\" or \"per-camera\", got {other:?}"
+        ),
+    }
+}
+
+/// Best-effort LAN IP for the mDNS record: the local address used to route to
+/// a public resolver (no packets are sent — UDP `connect` only sets the route).
+fn lan_ip() -> Option<std::net::IpAddr> {
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("8.8.8.8:80").ok()?;
+    probe.local_addr().ok().map(|a| a.ip())
+}
+
+fn build_advertiser(cfg: &HomekitConfig, instance: &str) -> Result<Arc<dyn MdnsAdvertiser>> {
+    if !cfg.advertise {
+        info!("homekit: mDNS advertisement disabled (advertise=false)");
+        return Ok(Arc::new(NullAdvertiser));
+    }
+    match lan_ip() {
+        Some(ip) => Ok(Arc::new(
+            MdnsSdAdvertiser::new(instance, ip).context("start mDNS advertiser")?,
+        )),
+        None => {
+            warn!("homekit: could not detect a LAN IP — running without mDNS");
+            Ok(Arc::new(NullAdvertiser))
+        }
+    }
+}
+
+/// One accessory (either mode): pairing store, bridge, camera services, sink,
+/// server. Returns the running handle.
+async fn bring_up(
+    instance: &str,
+    port: u16,
+    pairings_path: PathBuf,
+    entity: &str,
+    services: Vec<HapService>,
+    cfg: &HomekitConfig,
+    sessions: hapcam::SharedSessions,
+) -> Result<HapServerHandle> {
+    std::fs::create_dir_all(pairings_path.parent().context("pairings dir")?)
+        .context("create pairing store dir")?;
+    let PairingStoreProvisioning { store, setup_code } =
+        PairingStore::load_or_create(&pairings_path)
+            .map_err(|e| anyhow!("pairing store {}: {e}", pairings_path.display()))?;
+    if let Some(code) = &setup_code {
+        // Printed once, at first provisioning only — not recoverable later.
+        info!(
+            instance,
+            code = %code.expose(),
+            "HomeKit setup code — record it now (not recoverable afterwards)"
+        );
+    } else {
+        info!(instance, paired = true, "HomeKit accessory already provisioned");
+    }
+    let device_id = store
+        .accessory_id()
+        .map_err(|e| anyhow!("accessory id: {e}"))?;
+
+    let advertiser = build_advertiser(cfg, instance)?;
+    let record = HapServiceRecord::bridge(instance, port, &device_id);
+    let bridge = HapBridge::with_advertiser(record, advertiser.clone());
+    let eid = EntityId::parse(entity).map_err(|e| anyhow!("entity id {entity}: {e}"))?;
+    bridge
+        .add_camera_accessory(&eid, services)
+        .map_err(|e| anyhow!("register camera accessory: {e}"))?;
+
+    let sink = Arc::new(hapcam::HapCamSink::new(bridge.clone(), sessions));
+    let config = HapServerConfig {
+        bind_addr: std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+        write_sink: Some(sink),
+        ..Default::default()
+    };
+    let handle = start_server(config, bridge, Arc::new(store), advertiser)
+        .await
+        .map_err(|e| anyhow!("HAP server on port {port}: {e}"))?;
+    info!(instance, addr = %handle.local_addr(), "HAP server listening");
+    Ok(handle)
+}
+
+/// `mode: single` — ONE accessory, one 0x110 service per camera (capped).
+async fn run_single(
+    cfg: HomekitConfig,
+    hub: TapHub,
+    cameras: Vec<CameraConfig>,
+    transcode: TranscodeConfig,
+    ffmpeg_bin: String,
+    data_dir: PathBuf,
+    mut shutdown: ShutdownRx,
+) -> Result<()> {
+    let mut cameras = cameras;
+    if cameras.len() > hapcam::MAX_CAMERAS_PER_ACCESSORY {
+        warn!(
+            requested = cameras.len(),
+            cap = hapcam::MAX_CAMERAS_PER_ACCESSORY,
+            "homekit single mode: more cameras than services per accessory — truncating"
+        );
+        cameras.truncate(hapcam::MAX_CAMERAS_PER_ACCESSORY);
+    }
+    let services: Vec<HapService> = cameras.iter().map(hapcam::camera_service).collect();
+    let sessions = hapcam::new_shared_sessions();
+    let handle = bring_up(
+        "hearthcam",
+        cfg.port,
+        data_dir.join("homekit").join("pairings.json"),
+        "hearthcam.camera",
+        services,
+        &cfg,
+        sessions.clone(),
+    )
+    .await?;
+
+    let pump = tokio::spawn(run_pump(
+        hub,
+        sessions,
+        cameras,
+        transcode,
+        ffmpeg_bin,
+        shutdown.resubscribe(),
+    ));
+    let _ = shutdown.recv().await;
+    pump.abort();
+    handle.shutdown().await.map_err(|e| anyhow!("HAP shutdown: {e}"))?;
+    info!("homekit single-mode server stopped");
+    Ok(())
+}
+
+/// `mode: per-camera` — one accessory per camera; ports `cfg.port + index`;
+/// pairing store `pairings-<slug>.json`; instance `hearthcam-<slug>`.
+async fn run_per_camera(
+    cfg: HomekitConfig,
+    hub: TapHub,
+    cameras: Vec<CameraConfig>,
+    transcode: TranscodeConfig,
+    ffmpeg_bin: String,
+    data_dir: PathBuf,
+    mut shutdown: ShutdownRx,
+) -> Result<()> {
+    let sessions = hapcam::new_shared_sessions();
+    let mut handles = Vec::new();
+    let mut exposed = Vec::new();
+    for (i, cam) in cameras.iter().enumerate() {
+        let slug = hapcam::camera_slug(&cam.name);
+        let instance = format!("hearthcam-{slug}");
+        let port = cfg.port
+            .checked_add(i as u16)
+            .ok_or_else(|| anyhow!("homekit port overflow at camera {i}"))?;
+        let services = vec![hapcam::camera_service(cam)];
+        let handle = bring_up(
+            &instance,
+            port,
+            data_dir.join("homekit").join(format!("pairings-{slug}.json")),
+            &format!("hearthcam.{slug}"),
+            services,
+            &cfg,
+            sessions.clone(),
+        )
+        .await?;
+        exposed.push(cam.name.clone());
+        handles.push(handle);
+    }
+    info!(cameras = %exposed.join(", "), "homekit per-camera mode: all accessories up");
+
+    let pump = tokio::spawn(run_pump(
+        hub,
+        sessions,
+        cameras,
+        transcode,
+        ffmpeg_bin,
+        shutdown.resubscribe(),
+    ));
+    let _ = shutdown.recv().await;
+    pump.abort();
+    for handle in handles {
+        let _ = handle.shutdown().await;
+    }
+    info!("homekit per-camera servers stopped");
+    Ok(())
+}
+
+/// The media pump: hub frames → access units → SRTP RTP → controllers.
+///
+/// Video AU grouping is by equal `pts_ms` (same convention as
+/// `src/restream.rs`): a PTS change flushes the accumulated NALs as one AU.
+/// H.265 sources route every NAL through the ffmpeg transcoder; its H.264
+/// output AUs arrive on `aux_rx` and are packetized with a free-running
+/// timestamp (no source PTS survives the pipe).
+async fn run_pump(
+    hub: TapHub,
+    sessions: hapcam::SharedSessions,
+    cameras: Vec<CameraConfig>,
+    transcode: TranscodeConfig,
+    ffmpeg_bin: String,
+    mut shutdown: ShutdownRx,
+) {
+    let mut rx = hub.subscribe();
+    let (aux_tx, mut aux_rx) = tokio::sync::mpsc::channel::<Vec<Vec<u8>>>(16);
+    let mut tc: Option<hapcam::Transcoder> = if hapcam::needs_transcode(&cameras) {
+        match hapcam::Transcoder::spawn(&ffmpeg_bin, &transcode.engine, aux_tx) {
+            Ok(t) => {
+                info!(encoder = %t.encoder, "H.265 source detected — transcoding to H.264");
+                Some(t)
+            }
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "transcoder spawn failed — H.265 video will not stream");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Video AU accumulator (direct / non-transcoded path).
+    let mut video_au: Vec<Vec<u8>> = Vec::new();
+    let mut video_pts: Option<u64> = None;
+    let mut free_ts: u32 = 0;
+    let mut reap = tokio::time::interval(Duration::from_secs(30));
+
+    loop {
+        tokio::select! {
+            _ = shutdown.recv() => break,
+            _ = reap.tick() => {
+                for id in hapcam::reap_idle_sessions(&sessions) {
+                    info!(session = %id, "reaped idle HomeKit RTP session (no traffic for {}s)", hapcam::SESSION_TIMEOUT.as_secs());
+                }
+                if let Some(t) = tc.as_mut() {
+                    if !t.alive() {
+                        warn!("ffmpeg transcoder exited — H.265 video stopped");
+                        tc = None;
+                    }
+                }
+            }
+            frame = rx.recv() => {
+                match frame {
+                    Ok(TapFrame::Video { nal, pts_ms, .. }) => {
+                        if let Some(t) = tc.as_mut() {
+                            t.feed(&nal).await;
+                        } else if video_pts != Some(pts_ms) {
+                            // PTS changed → the previous AU is complete.
+                            if let Some(pts) = video_pts {
+                                let _ = hapcam::send_video_au(&sessions, &video_au, pts);
+                            }
+                            video_au.clear();
+                            video_pts = Some(pts_ms);
+                            video_au.push(nal);
+                        } else {
+                            video_au.push(nal);
+                            if video_au.len() >= MAX_AU_NALS {
+                                // Safety valve: never hold an unbounded AU.
+                                if let Some(pts) = video_pts {
+                                    let _ = hapcam::send_video_au(&sessions, &video_au, pts);
+                                }
+                                video_au.clear();
+                                video_pts = None;
+                            }
+                        }
+                    }
+                    Ok(TapFrame::Audio { aac, pts_ms }) => {
+                        let _ = hapcam::send_audio_au(&sessions, &aac, pts_ms);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        info!("tap hub closed — homekit pump stopping");
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(skipped = n, "tap hub lagged — dropping frames");
+                    }
+                }
+            }
+            au = aux_rx.recv() => {
+                match au {
+                    Some(au) => {
+                        free_ts = hapcam::next_free_ts(free_ts, hapcam::VIDEO_CLOCK, TRANSCODE_FPS);
+                        let _ = hapcam::send_video_au_ts(&sessions, &au, free_ts);
+                    }
+                    None => {
+                        warn!("transcoder output channel closed — H.265 video stopped");
+                        tc = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Final flush so a controller mid-stream gets the last AU.
+    if !video_au.is_empty() {
+        if let Some(pts) = video_pts {
+            let _ = hapcam::send_video_au(&sessions, &video_au, pts);
+        }
+    }
 }

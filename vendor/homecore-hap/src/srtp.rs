@@ -102,7 +102,12 @@ impl Aes128 {
                 rcon_iter += 1;
             }
             for j in 0..4 {
-                rk[i] = rk[i - 4] ^ temp[j];
+                // hearthcam: FIX — FIPS-197 §5.2 mandates w[k] = w[k-4] ^ temp;
+                // the upstream code used rk[i-4] (word k-1) as the base, which
+                // corrupted every round key after the first (the aes128_fips197_c1
+                // and RFC 3711 B.2/B.3 test vectors failed). Byte offset of
+                // w[k-4] is i-16.
+                rk[i] = rk[i - 16] ^ temp[j];
                 i += 1;
             }
         }
@@ -415,7 +420,13 @@ fn encrypt_counter(aes: &Aes128, iv: &[u8; 16], out: &mut [u8]) {
         let mut block = counter_iv;
         aes.encrypt_block(&mut block);
         let take = (out.len() - outpos).min(16);
-        out[outpos..outpos + take].copy_from_slice(&block[..take]);
+        // hearthcam: FIX — AES-CM (RFC 3711 §4.1) XORs the keystream into the
+        // payload; the upstream code overwrote it with the raw keystream block,
+        // which silently destroyed data on encrypt and made decrypt a no-op
+        // (zero-payload KDF derivation masked the bug because 0 ^ k == k).
+        for (o, b) in out[outpos..outpos + take].iter_mut().zip(&block[..take]) {
+            *o ^= *b;
+        }
         outpos += take;
         i = i.wrapping_add(1);
     }

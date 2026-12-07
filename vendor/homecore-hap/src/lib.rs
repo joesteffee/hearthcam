@@ -12,6 +12,7 @@
 //! | Module | Purpose |
 //! |--------|---------|
 //! | [`accessory`] | HAP service / characteristic enum catalogue |
+//! | [`camera`] | hearthcam: CameraRTPStreamManagement (0x110) TLV8 codec |
 //! | [`mapping`] | `EntityToAccessoryMapper` — HOMECORE entity → HAP |
 //! | [`bridge`] | `HapBridge` — owns exposed accessories |
 //! | [`mdns`] | `MdnsAdvertiser` trait + `NullAdvertiser` stub |
@@ -24,6 +25,10 @@
 
 pub mod accessory;
 pub mod bridge;
+/// hearthcam: camera RTP stream management support (service 0x110) — pure
+/// TLV8 codec + UUID constants, verified against HAP-NodeJS, go2rtc and the
+/// homebridge-camera-ffmpeg references.
+pub mod camera;
 mod crypto;
 pub mod error;
 pub mod mapping;

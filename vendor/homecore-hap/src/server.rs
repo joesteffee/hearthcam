@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use httparse::Status;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -94,6 +95,10 @@ pub struct CharacteristicWrite {
     pub accessory_type: HapAccessoryType,
     pub characteristic: HapCharacteristic,
     pub value: Value,
+    /// hearthcam: index of the service inside the accessory the write
+    /// targets (0 for legacy single-service accessories; camera accessories
+    /// carry one service per camera).
+    pub service_index: usize,
 }
 
 /// Receives controller writes. Implementations translate HAP characteristics
@@ -858,39 +863,72 @@ fn accessories_json(bridge: &HapBridge) -> Value {
         "services": [accessory_information(1, "HOMECORE Bridge")]
     })];
     for (aid, accessory) in accessories {
-        let mut characteristics = Vec::new();
-        for (index, (kind, value)) in accessory.mapping.characteristics.iter().enumerate() {
-            let mut characteristic = json!({
-                "iid": 8 + index as u64,
-                "type": characteristic_type(*kind),
-                "perms": if is_writable(*kind) { vec!["pr", "pw", "ev"] } else { vec!["pr", "ev"] },
-                "format": characteristic_format(value),
-                "value": characteristic_value(value),
-            });
-            // Writable numeric characteristics need their range so the Home
-            // app can render a slider/switch; iOS rejects a writable uint8
-            // without bounds.
-            if let Some((min, max, step)) = characteristic_limits(*kind) {
-                characteristic["minValue"] = json!(min);
-                characteristic["maxValue"] = json!(max);
-                characteristic["minStep"] = json!(step);
+        // hearthcam: iterate the accessory's service list (legacy = one
+        // service mirroring `mapping`; camera accessories = one service per
+        // camera). IID layout: service s at 7 + 8*s, characteristic j of
+        // service s at 8 + 8*s + j — identical to the legacy 7 / 8+j for
+        // single-service accessories.
+        let mut services = Vec::new();
+        for (s, service) in accessory.services.iter().enumerate() {
+            let mut characteristics = Vec::new();
+            for (index, (kind, value)) in service.characteristics.iter().enumerate() {
+                let mut characteristic = json!({
+                    "iid": 8 + 8 * s as u64 + index as u64,
+                    "type": characteristic_type(*kind),
+                    "perms": characteristic_perms(*kind, value),
+                    "format": characteristic_format(value),
+                    "value": characteristic_value(value),
+                });
+                // Writable numeric characteristics need their range so the Home
+                // app can render a slider/switch; iOS rejects a writable uint8
+                // without bounds.
+                if let Some((min, max, step)) = characteristic_limits(*kind) {
+                    characteristic["minValue"] = json!(min);
+                    characteristic["maxValue"] = json!(max);
+                    characteristic["minStep"] = json!(step);
+                }
+                characteristics.push(characteristic);
             }
-            characteristics.push(characteristic);
+            services.push(json!({
+                "iid": 7 + 8 * s as u64,
+                "type": service_type(service.kind),
+                "primary": s == 0,
+                "characteristics": characteristics,
+            }));
         }
         output.push(json!({
             "aid": aid,
-            "services": [
-                accessory_information(1, accessory.entity_id.as_str()),
-                {
-                    "iid": 7,
-                    "type": service_type(accessory.accessory_type),
-                    "primary": true,
-                    "characteristics": characteristics,
-                }
-            ]
+            "services": std::iter::once(accessory_information(1, accessory.entity_id.as_str()))
+                .chain(services)
+                .collect::<Vec<_>>(),
         }));
     }
     json!({ "accessories": output })
+}
+
+/// hearthcam: locate a characteristic by iid inside an accessory. Single-
+/// service accessories use the legacy dense layout (iid 8+j); multi-service
+/// (camera) accessories use the stride-8 layout from `accessories_json`.
+fn locate_characteristic(
+    accessory: &ExposedAccessory,
+    iid: u64,
+) -> Option<(usize, HapCharacteristic)> {
+    if iid < 8 {
+        return None;
+    }
+    if accessory.services.len() <= 1 {
+        return accessory
+            .services
+            .first()
+            .and_then(|service| service.characteristics.get((iid - 8) as usize))
+            .map(|(kind, _)| (0, *kind));
+    }
+    let offset = iid - 8;
+    let s = (offset / 8) as usize;
+    let j = (offset % 8) as usize;
+    let service = accessory.services.get(s)?;
+    let (kind, _) = service.characteristics.get(j)?;
+    Some((s, *kind))
 }
 
 fn accessory_information(iid: u64, name: &str) -> Value {
@@ -937,12 +975,9 @@ fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
             .iter()
             .find(|(candidate, _)| *candidate == aid)
             .and_then(|(_, accessory)| {
-                accessory
-                    .mapping
-                    .characteristics
-                    .get(iid.saturating_sub(8) as usize)
-            })
-            .map(|(_, value)| characteristic_value(value));
+                let (s, kind) = locate_characteristic(accessory, iid)?;
+                accessory_characteristic_value(accessory, s, kind)
+            });
         values.push(match value {
             Some(value) => json!({"aid": aid, "iid": iid, "value": value}),
             None => json!({"aid": aid, "iid": iid, "status": -70409}),
@@ -1004,16 +1039,13 @@ fn characteristics_write_response(
             statuses.push(json!({"aid": aid, "iid": iid, "status": -70409}));
             continue;
         };
-        let Some((characteristic, _)) = accessory
-            .mapping
-            .characteristics
-            .get(iid.saturating_sub(8) as usize)
-        else {
+        // hearthcam: locate through the service list (camera-aware).
+        let Some((service_index, characteristic)) = locate_characteristic(accessory, iid) else {
             statuses.push(json!({"aid": aid, "iid": iid, "status": -70409}));
             continue;
         };
 
-        if !is_writable(*characteristic) {
+        if !is_writable(characteristic) {
             tracing::debug!(
                 entity = %accessory.entity_id,
                 ?characteristic,
@@ -1040,6 +1072,7 @@ fn characteristics_write_response(
             accessory_type: accessory.accessory_type,
             characteristic: characteristic.clone(),
             value: written.clone(),
+            service_index,
         };
         match sink.write(&write) {
             Ok(()) => {
@@ -1114,7 +1147,8 @@ fn event_payload(
         .iter()
         .enumerate()
         .filter_map(|(index, (_, value))| {
-            let iid = index as u64 + 8;
+            // hearthcam: event iids follow the service stride layout.
+            let iid = 8 + 8 * event.service_index as u64 + index as u64;
             subscriptions
                 .contains(&(aid, iid))
                 .then(|| json!({"aid": aid, "iid": iid, "value": characteristic_value(value)}))
@@ -1134,6 +1168,41 @@ fn characteristic_value(value: &HapCharacteristicValue) -> Value {
         HapCharacteristicValue::Bool(value) => json!(value),
         HapCharacteristicValue::UInt8(value) => json!(value),
         HapCharacteristicValue::Float(value) => json!(value),
+        // hearthcam: tlv8 characteristics travel as base64 strings (HAP+JSON).
+        HapCharacteristicValue::Raw(bytes) => json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
+    }
+}
+
+/// hearthcam: read a stored camera characteristic value from a service.
+fn accessory_characteristic_value(
+    accessory: &ExposedAccessory,
+    service_index: usize,
+    kind: HapCharacteristic,
+) -> Option<Value> {
+    let service = accessory.services.get(service_index)?;
+    let (_, value) = service.characteristics.iter().find(|(k, _)| *k == kind)?;
+    Some(characteristic_value(value))
+}
+
+/// hearthcam: permission list per characteristic. Legacy kinds keep the
+/// historical behaviour; camera tlv8 kinds use HAP-NodeJS perms
+/// (114/115/116 read-only, 117/118 read+write, 120 read+event).
+fn characteristic_perms(
+    kind: HapCharacteristic,
+    value: &HapCharacteristicValue,
+) -> Vec<&'static str> {
+    if matches!(value, HapCharacteristicValue::Raw(_)) {
+        return match kind {
+            HapCharacteristic::SelectedRTPStreamConfiguration
+            | HapCharacteristic::SetupEndpoints => vec!["pr", "pw"],
+            HapCharacteristic::StreamingStatus => vec!["pr", "ev"],
+            _ => vec!["pr"],
+        };
+    }
+    if is_writable(kind) {
+        vec!["pr", "pw", "ev"]
+    } else {
+        vec!["pr", "ev"]
     }
 }
 
@@ -1145,6 +1214,9 @@ fn is_writable(kind: HapCharacteristic) -> bool {
             | HapCharacteristic::Brightness
             | HapCharacteristic::TargetDoorState
             | HapCharacteristic::LockTargetState
+            // hearthcam: camera stream setup writes land in the sink.
+            | HapCharacteristic::SelectedRTPStreamConfiguration
+            | HapCharacteristic::SetupEndpoints
     )
 }
 
@@ -1164,6 +1236,8 @@ fn characteristic_format(value: &HapCharacteristicValue) -> &'static str {
         HapCharacteristicValue::Bool(_) => "bool",
         HapCharacteristicValue::UInt8(_) => "uint8",
         HapCharacteristicValue::Float(_) => "float",
+        // hearthcam:
+        HapCharacteristicValue::Raw(_) => "tlv8",
     }
 }
 
@@ -1183,6 +1257,8 @@ fn service_type(kind: HapAccessoryType) -> &'static str {
         HapAccessoryType::Door => "41",
         HapAccessoryType::Lock => "45",
         HapAccessoryType::SecuritySystem => "7E",
+        // hearthcam: CameraRTPStreamManagement (0x110).
+        HapAccessoryType::Camera => "110",
     }
 }
 
@@ -1201,6 +1277,14 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::LockCurrentState => "1D",
         HapCharacteristic::LockTargetState => "1E",
         HapCharacteristic::SecuritySystemCurrentState => "66",
+        // hearthcam: camera RTP stream management characteristics (0x114–
+        // 0x118, 0x120); short hex forms per the HAP spec.
+        HapCharacteristic::SupportedVideoStreamConfiguration => "114",
+        HapCharacteristic::SupportedAudioStreamConfiguration => "115",
+        HapCharacteristic::SupportedRTPConfiguration => "116",
+        HapCharacteristic::SelectedRTPStreamConfiguration => "117",
+        HapCharacteristic::SetupEndpoints => "118",
+        HapCharacteristic::StreamingStatus => "120",
     }
 }
 

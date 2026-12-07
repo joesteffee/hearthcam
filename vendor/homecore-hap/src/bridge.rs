@@ -14,12 +14,28 @@ use crate::error::HapError;
 use crate::mapping::{AccessoryMapping, EntityToAccessoryMapper};
 use crate::mdns::{HapServiceRecord, MdnsAdvertiser, NullAdvertiser};
 
+/// One HAP service inside an accessory: its kind plus the characteristic
+/// values currently held. Legacy (single-service) accessories expose exactly
+/// one `HapService` derived from their [`AccessoryMapping`]; camera
+/// accessories expose up to eight (hearthcam Phase-1: one camera service per
+/// camera on a shared accessory).
+#[derive(Debug, Clone)]
+pub struct HapService {
+    pub kind: HapAccessoryType,
+    pub characteristics: Vec<(HapCharacteristic, HapCharacteristicValue)>,
+}
+
 /// One registered HAP accessory — an entity + its last-known mapping.
 #[derive(Debug, Clone)]
 pub struct ExposedAccessory {
     pub entity_id: EntityId,
     pub accessory_type: HapAccessoryType,
     pub mapping: AccessoryMapping,
+    /// hearthcam: service list. `services[0]` mirrors `mapping` for legacy
+    /// accessories; camera accessories replace `mapping` with a stub and
+    /// carry their real services here. IID layout in `server.rs`: service
+    /// `s` at iid `7 + 8*s`, characteristic `j` at `8 + 8*s + j`.
+    pub services: Vec<HapService>,
 }
 
 /// A characteristic snapshot emitted after a registered entity changes.
@@ -27,6 +43,9 @@ pub struct ExposedAccessory {
 pub struct CharacteristicEvent {
     pub entity_id: EntityId,
     pub accessory_type: HapAccessoryType,
+    /// hearthcam: which service inside the accessory the changes belong to
+    /// (0 for legacy single-service accessories).
+    pub service_index: usize,
     pub characteristics: Vec<(HapCharacteristic, HapCharacteristicValue)>,
 }
 
@@ -83,10 +102,17 @@ impl HapBridge {
     ) -> Result<(), HapError> {
         let mapping = EntityToAccessoryMapper::map(entity_id, state)?;
         let accessory_type = mapping.accessory_type;
+        // hearthcam: legacy accessories keep `mapping` authoritative and
+        // expose a one-element service list mirroring it.
+        let services = vec![HapService {
+            kind: accessory_type,
+            characteristics: mapping.characteristics.clone(),
+        }];
         let exposed = ExposedAccessory {
             entity_id: entity_id.clone(),
             accessory_type,
             mapping,
+            services,
         };
         let mut inner = self.inner.write().unwrap();
         if inner.accessories.contains_key(entity_id) {
@@ -129,7 +155,72 @@ impl HapBridge {
         let _ = self.events.send(CharacteristicEvent {
             entity_id: entity_id.clone(),
             accessory_type,
+            service_index: 0,
             characteristics: mapping.characteristics,
+        });
+        Ok(())
+    }
+
+    /// hearthcam: register a multi-service accessory (camera). `mapping` is
+    /// replaced by a stub carrying `accessory_type = Camera` with empty
+    /// characteristics; the real content lives in `services`.
+    pub fn add_camera_accessory(
+        &self,
+        entity_id: &EntityId,
+        services: Vec<HapService>,
+    ) -> Result<(), HapError> {
+        let service_count = services.len();
+        let exposed = ExposedAccessory {
+            entity_id: entity_id.clone(),
+            accessory_type: HapAccessoryType::Camera,
+            mapping: AccessoryMapping {
+                accessory_type: HapAccessoryType::Camera,
+                characteristics: Vec::new(),
+            },
+            services,
+        };
+        let mut inner = self.inner.write().unwrap();
+        if inner.accessories.contains_key(entity_id) {
+            return Err(HapError::AlreadyRegistered(entity_id.as_str().to_owned()));
+        }
+        inner.accessories.insert(entity_id.clone(), exposed);
+        tracing::debug!(entity = %entity_id, services = service_count, "HAP camera accessory registered");
+        Ok(())
+    }
+
+    /// hearthcam: update one stored characteristic inside a camera service
+    /// and emit a targeted event (used by the camera stream sink to publish
+    /// SetupEndpoints responses and StreamingStatus transitions).
+    pub fn set_camera_characteristic(
+        &self,
+        entity_id: &EntityId,
+        service_index: usize,
+        kind: HapCharacteristic,
+        value: HapCharacteristicValue,
+    ) -> Result<(), HapError> {
+        let mut inner = self.inner.write().unwrap();
+        let accessory = inner
+            .accessories
+            .get_mut(entity_id)
+            .ok_or_else(|| HapError::EntityNotFound(entity_id.as_str().to_owned()))?;
+        let service = accessory
+            .services
+            .get_mut(service_index)
+            .ok_or_else(|| HapError::EntityNotFound(format!("{entity_id}: service {service_index}")))?;
+        match service
+            .characteristics
+            .iter_mut()
+            .find(|(existing, _)| *existing == kind)
+        {
+            Some(slot) => slot.1 = value.clone(),
+            None => service.characteristics.push((kind, value.clone())),
+        }
+        drop(inner);
+        let _ = self.events.send(CharacteristicEvent {
+            entity_id: entity_id.clone(),
+            accessory_type: HapAccessoryType::Camera,
+            service_index,
+            characteristics: vec![(kind, value)],
         });
         Ok(())
     }
