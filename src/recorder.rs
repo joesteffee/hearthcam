@@ -418,13 +418,31 @@ async fn record_once(
                 if new_progress {
                     last_progress_ms = now;
                 }
-                let deadline_hit = highest.is_none()
-                    || now
-                        > last_progress_ms
-                            + (highest.unwrap_or(start_number).saturating_sub(start_number) + 1)
-                                * segment_secs
-                                * 1000
-                            + grace.as_millis() as u64;
+                // The deadline must follow the *highest segment index on
+                // disk* (final `.mp4` or the in-flight `.part`), not the
+                // consecutive `.part` count: renaming a closed part to `.mp4`
+                // resets that count to 1, so a count-based deadline would
+                // fire `grace` seconds into every healthy run and restart
+                // ffmpeg in a storm (observed live: every ~30 s per camera,
+                // deleting the in-flight `.part` each cycle and losing
+                // footage). Progress is measured by `scan_max_index`, which
+                // sees both file kinds; indexing also counts as progress so a
+                // quiet-but-indexing run never trips the deadline.
+                //
+                // `highest == None` (fresh dir, no file yet) must NOT trip the
+                // deadline: ffmpeg needs time to connect, DESCRIBE/SETUP/PLAY
+                // and buffer the first GOP before the muxer creates
+                // seg_000000.mp4.part. An `is_none()` short-circuit fired the
+                // deadline on the first poll tick of every healthy run — the
+                // startup restart storm (observed live after f1de858). The
+                // formula's natural grace (segment_secs + max(20 s, 2×)) covers
+                // the startup delay exactly like the pre-f1de858 code.
+                let deadline_hit = now
+                    > last_progress_ms
+                        + (highest.unwrap_or(start_number).saturating_sub(start_number) + 1)
+                            * segment_secs
+                            * 1000
+                        + grace.as_millis() as u64;
                 if deadline_hit {
                     // No segment index has advanced for more than a segment
                     // plus grace: ffmpeg died or the camera went silent.

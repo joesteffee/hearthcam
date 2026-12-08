@@ -605,6 +605,96 @@ async fn recorder_no_restart_storm_while_streaming() {
         .unwrap();
 }
 
+const FAKE_FFMPEG_DELAYED: &str = r#"#!/usr/bin/env bash
+set -u
+if [ -n "${FAKE_TRACE:-}" ]; then
+  exec 2>>"$FAKE_TRACE"
+fi
+pattern="${!#}"
+outdir="$(dirname "$pattern")"
+mkdir -p "$outdir"
+start=0
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-segment_start_number" ]; then start="$a"; fi
+  prev="$a"
+done
+# Simulates a real ffmpeg RTSP recorder: nothing is created for the first
+# N seconds (RTSP connect + DESCRIBE/SETUP/PLAY + first GOP buffering),
+# then one in-flight .part per second, forever. The recorder must NOT
+# declare the run dead during the silent startup window — the deadline is
+# measured from spawn, and the fresh-dir case has no `highest` index yet.
+prefix="${pattern%\%06d.mp4.part}"
+sleep "${FAKE_DELAY_SECS:-8}"
+i=0
+while true; do
+  num=$(printf '%06d' $((start + i)))
+  echo "fake video segment $num" > "${prefix}${num}.mp4.part"
+  sleep 1
+  i=$((i + 1))
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorder_tolerates_slow_first_segment() {
+    // The startup-deadline regression: a deadline that fires on the first
+    // poll tick when the directory is still empty (`highest.is_none()`
+    // short-circuit) restarts ffmpeg in a storm before it ever creates a
+    // file. Here the fake stays silent for 8 s (well past the 500 ms poll),
+    // then streams 1 s segments forever.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("rec");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Db::open(&dir.path().join("t.db")).unwrap();
+
+    let bin = dir.path().join("fake-ffmpeg-delayed.sh");
+    std::fs::write(&bin, FAKE_FFMPEG_DELAYED).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let trace = dir.path().join("fake.trace");
+    std::env::set_var("FAKE_TRACE", &trace);
+    std::env::set_var("FAKE_DELAY_SECS", "8");
+
+    let cam = camera("camD", &[("main", "1s")]);
+    let st = cam.streams[0].clone();
+    let (tx, rx) = hearthcam::shutdown_channel();
+    let db_task = db.clone();
+    let root2 = root.clone();
+    let bin_str = bin.to_string_lossy().to_string();
+    let handle = tokio::spawn(async move {
+        recorder::run_recorder(cam, st, db_task, root2, bin_str, 1, rx).await
+    });
+    let _keep_tx_alive = tx;
+
+    // 8 s silence + a few streaming segments. The pre-fix deadline fired on
+    // the first poll tick (no file yet); the fixed one must survive the
+    // startup window and index segments once they appear.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+
+    let rows = db.oldest_first(100).unwrap();
+    let trace_contents = std::fs::read_to_string(&trace).unwrap_or_default();
+    assert!(
+        rows.len() >= 3,
+        "expected several indexed segments after the silent startup, got {}\nfake trace:\n{trace_contents}",
+        rows.len()
+    );
+    // Single spawn: the fake logs each segment it created; a restart storm
+    // would show its loop restarting (re-anchored numbering / re-sleep).
+    let fake_runs = trace_contents.matches("fake video segment").count();
+    assert!(
+        fake_runs < rows.len() as usize + 8,
+        "fake restarted during the silent window (trace):\n{trace_contents}"
+    );
+
+    drop(_keep_tx_alive);
+    tokio::time::timeout(Duration::from_secs(15), handle)
+        .await
+        .expect("run_recorder did not exit after shutdown")
+        .unwrap()
+        .unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // recorder.rs — real ffmpeg lavfi e2e (only when the binary exists)
 // ---------------------------------------------------------------------------
