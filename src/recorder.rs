@@ -54,10 +54,13 @@
 //!   durations approximate `segment_secs` (camera GOP dependent); the anchor
 //!   is deliberately wall-clock per contract. Gaps between restarts show as
 //!   timeline gaps because each run re-anchors at its own spawn time.
-//! - Death detection: ffmpeg exit is detected via `try_wait`; a segment that
-//!   is missing or still being written past `expected_done + grace`
-//!   (`max(20s, 2*segment_secs)`) is treated as a stalled/dead stream and
-//!   triggers the same restart-with-backoff path.
+//! - Death detection: ffmpeg exit is detected via `try_wait`; a stall deadline
+//!   also triggers the same restart-with-backoff path. The deadline is based
+//!   on the highest segment index present on disk (`.mp4` or `.part`, via
+//!   `scan_max_index_opt`) plus `max(20s, 2*segment_secs)` of grace, re-armed
+//!   on every indexed segment — NOT on the consecutive `.part` count, which
+//!   resets to 1 each time a closed part is renamed to `.mp4` (that bug
+//!   restarted every healthy run ~30 s in, deleting the in-flight part).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -341,6 +344,14 @@ async fn record_once(
     // stalled (covers RTSP connect delay and long camera GOPs).
     let grace = Duration::from_secs(segment_secs.min(3600).saturating_mul(2)).max(Duration::from_secs(20));
 
+    // Progress tracking for the stall deadline (see the poll loop). Indexing
+    // renames closed parts to `.mp4`, so neither the consecutive `.part`
+    // count nor "parts present" is a valid progress signal — both reset as
+    // the muxer advances. Progress is tracked as the highest segment index
+    // seen on disk (final `.mp4` or in-flight `.part`).
+    let mut highest_seen: Option<u64> = scan_max_index_opt(&dir).ok().flatten();
+    let mut last_progress_ms = spawn_ms;
+
     let outcome = loop {
         tokio::select! {
             _ = shutdown.recv() => break Outcome::Shutdown,
@@ -361,38 +372,63 @@ async fn record_once(
                     }
                     break Outcome::Restart("ffmpeg exited");
                 }
-                let arrival = index_trailing_count(&dir, start_number);
                 let now = now_ms();
                 // The muxer closes each part as the next one starts. Index
                 // every part *below* the newest existing one once it has gone
                 // quiet; the newest part is still in flight and must not be
-                // renamed out from under a running ffmpeg. (This tick used to
-                // stat only start+arrival — the first *missing* file by
-                // definition — so closed parts were never indexed until a
-                // clean ffmpeg exit.)
-                for n in start_number..start_number + arrival.saturating_sub(1) {
-                    let p = dir.join(part_name(n));
-                    let quiet = std::fs::metadata(&p)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .map(|mt| now.saturating_sub(sys_to_ms(mt)) >= STABLE.as_millis() as u64)
-                        .unwrap_or(false);
-                    if quiet
-                        && index_segment(db, camera, tier, &dir, y, m, d, spawn_ms, segment_secs, n - start_number, n)
-                    {
-                        *attempt = 0; // successful indexing resets backoff
+                // renamed out from under a running ffmpeg. The scan must use
+                // the highest index on disk (scan_max_index), not the
+                // consecutive `.part` count: indexing renames parts to `.mp4`,
+                // so the count resets to 1 every tick and only the first part
+                // of each run ever got indexed (observed live: 1068 orphan
+                // `.part` files, 0 `.mp4`, empty DB).
+                let mut new_progress = false;
+                let highest = scan_max_index_opt(&dir).ok().flatten();
+                if let Some(h) = highest {
+                    if highest_seen.is_none_or(|s| h > s) {
+                        highest_seen = Some(h);
+                        new_progress = true;
+                    }
+                    let mut n = start_number;
+                    while n < h {
+                        let p = dir.join(part_name(n));
+                        let quiet = std::fs::metadata(&p)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .map(|mt| now.saturating_sub(sys_to_ms(mt)) >= STABLE.as_millis() as u64)
+                            .unwrap_or(false);
+                        if quiet
+                            && index_segment(db, camera, tier, &dir, y, m, d, spawn_ms, segment_secs, n - start_number, n)
+                        {
+                            *attempt = 0; // successful indexing resets backoff
+                        }
+                        n += 1;
                     }
                 }
-                let deadline_hit =
-                    now > spawn_ms + arrival.saturating_add(1) * segment_secs * 1000 + grace.as_millis() as u64;
+                // The deadline must follow the *highest segment index on
+                // disk* (final `.mp4` or the in-flight `.part`), not the
+                // consecutive `.part` count: renaming a closed part to `.mp4`
+                // resets that count to 1, so a count-based deadline would
+                // fire `grace` seconds into every healthy run and restart
+                // ffmpeg in a storm (observed live: every ~30 s per camera,
+                // deleting the in-flight `.part` each cycle and losing
+                // footage). Progress is measured by `scan_max_index`, which
+                // sees both file kinds; indexing also counts as progress so a
+                // quiet-but-indexing run never trips the deadline.
+                if new_progress {
+                    last_progress_ms = now;
+                }
+                let deadline_hit = highest.is_none()
+                    || now
+                        > last_progress_ms
+                            + (highest.unwrap_or(start_number).saturating_sub(start_number) + 1)
+                                * segment_secs
+                                * 1000
+                            + grace.as_millis() as u64;
                 if deadline_hit {
-                    // No new part has appeared for more than a segment plus
-                    // grace: ffmpeg died or the camera went silent.
-                    let expected = if arrival > 0 {
-                        dir.join(part_name(start_number + arrival - 1))
-                    } else {
-                        dir.join(part_name(start_number))
-                    };
+                    // No segment index has advanced for more than a segment
+                    // plus grace: ffmpeg died or the camera went silent.
+                    let expected = dir.join(part_name(highest.unwrap_or(start_number)));
                     tracing::warn!(
                         camera, tier,
                         expected = %expected.display(),
@@ -410,18 +446,6 @@ async fn record_once(
     stderr_task.abort();
     stdout_task.abort();
     outcome
-}
-
-/// Number of consecutive completed part files starting at `start_number`.
-fn index_trailing_count(dir: &Path, start_number: u64) -> u64 {
-    let mut n = 0;
-    while dir.join(part_name(start_number + n)).exists() {
-        n += 1;
-        if n > 4096 {
-            break;
-        }
-    }
-    n
 }
 
 /// After a clean ffmpeg exit, rename+index any part files the muxer closed

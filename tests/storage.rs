@@ -168,7 +168,7 @@ const LOW: f64 = 0.85;
 fn plan_no_op_below_high() {
     // Fresh segments, moderate usage → nothing to do.
     let segs = vec![seg(1, "cam", "main", NOW - 100), seg(2, "cam", "main", NOW - 50)];
-    let m = ages(&[("cam", "main", 3600_000)]);
+    let m = ages(&[("cam", "main", 3_600_000)]);
     assert!(plan_deletions(&segs, &m, NOW, HIGH - 0.001, HIGH, LOW, HARD_FLOOR).is_empty());
     // Boundary: usage exactly at high is NOT above it.
     assert!(plan_deletions(&segs, &m, NOW, HIGH, HIGH, LOW, HARD_FLOOR).is_empty());
@@ -477,6 +477,126 @@ async fn recorder_indexes_fake_ffmpeg_segments() {
 
     // Shutdown must kill+reap and return Ok (fake already exited, but the
     // recorder must still honor shutdown cleanly).
+    drop(_keep_tx_alive);
+    tokio::time::timeout(Duration::from_secs(15), handle)
+        .await
+        .expect("run_recorder did not exit after shutdown")
+        .unwrap()
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// recorder.rs — restart-storm regression (deadline must track the highest
+// segment index on disk, not the consecutive .part count)
+// ---------------------------------------------------------------------------
+
+/// Fake ffmpeg that produces ONE segment every `1s` forever and never exits.
+/// Used to prove the recorder's stall deadline does not fire during a
+/// healthy long-running mux. Regression: the poll loop used to derive the
+/// deadline from the consecutive `.part` count, which resets to 1 every time
+/// a closed part is renamed to `.mp4` — so the deadline tripped ~grace
+/// seconds into EVERY healthy run, restarting ffmpeg in a storm (live: every
+/// ~30 s, deleting the in-flight `.part` and losing footage).
+const FAKE_FFMPEG_CONTINUOUS: &str = r#"#!/usr/bin/env bash
+set -u
+# Trace everything: if the script fails to start or misbehaves, the recorder
+# test failure message prints this file's contents for diagnosis.
+if [ -n "${FAKE_TRACE:-}" ]; then
+  exec 2>>"$FAKE_TRACE"
+fi
+pattern="${!#}"
+outdir="$(dirname "$pattern")"
+mkdir -p "$outdir"
+start=0
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-segment_start_number" ]; then start="$a"; fi
+  prev="$a"
+done
+# pattern is {dir}/seg_%06d.mp4.part. The fake only ever CREATES in-flight
+# .part files — like the real segment muxer, it never renames them. The
+# recorder's poll loop is the one that renames quiet .part files to .mp4
+# and inserts the DB rows (renaming inside the fake would starve the very
+# logic under test).
+prefix="${pattern%\%06d.mp4.part}"
+i=0
+while true; do
+  num=$(printf '%06d' $((start + i)))
+  echo "fake video segment $num" > "${prefix}${num}.mp4.part"
+  sleep 1
+  i=$((i + 1))
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorder_no_restart_storm_while_streaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("rec");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Db::open(&dir.path().join("t.db")).unwrap();
+
+    let bin = dir.path().join("fake-ffmpeg-continuous.sh");
+    std::fs::write(&bin, FAKE_FFMPEG_CONTINUOUS).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let trace = dir.path().join("fake.trace");
+    std::env::set_var("FAKE_TRACE", &trace);
+    eprintln!("TEST: bin={} exists={} mode={:?}", bin.display(), bin.exists(),
+        std::fs::metadata(&bin).map(|m| m.permissions().mode()));
+
+    let cam = camera("camS", &[("main", "1s")]);
+    let st = cam.streams[0].clone();
+    let (tx, rx) = hearthcam::shutdown_channel();
+    let db_task = db.clone();
+    let root2 = root.clone();
+    let bin_str = bin.to_string_lossy().to_string();
+    let handle = tokio::spawn(async move {
+        recorder::run_recorder(cam, st, db_task, root2, bin_str, 1, rx).await
+    });
+    let _keep_tx_alive = tx;
+
+    // Let the fake produce several segments (1 s each). The old deadline
+    // fired ~22 s into the run (grace = max(20 s, 2*1 s)); the fixed one
+    // must not fire at all while segments keep appearing.
+    tokio::time::sleep(Duration::from_secs(28)).await;
+
+    // No restart storm: the day dir keeps a single growing sequence and the
+    // DB has rows spread over the whole window, contiguous (a storm would
+    // restart ffmpeg and leave gaps/re-anchored timestamps).
+    let rows = db.oldest_first(100).unwrap();
+    let trace_contents = std::fs::read_to_string(&trace).unwrap_or_default();
+    let listing = std::fs::read_dir(root.join("camS/main"))
+        .map(|d| {
+            let mut v = Vec::new();
+            for e in d.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if let Ok(sub) = std::fs::read_dir(&p) {
+                        for e2 in sub.flatten() {
+                            v.push(format!("{}/{}", p.file_name().unwrap_or_default().to_string_lossy(), e2.file_name().to_string_lossy()));
+                        }
+                    }
+                }
+            }
+            v
+        })
+        .unwrap_or_default();
+    assert!(
+        rows.len() >= 3,
+        "expected several indexed segments in 28 s, got {}\nfake trace:\n{trace_contents}\nday-dir listing:\n{listing:?}",
+        rows.len()
+    );
+    // Anchoring must stay contiguous from the single spawn: end of segment k
+    // == start of segment k+1 (no gaps from restarts).
+    for w in rows.windows(2) {
+        assert_eq!(
+            w[0].end_ms, w[1].start_ms,
+            "segments must be contiguous (no restart gaps): {:?} -> {:?}",
+            w[0].path, w[1].path
+        );
+    }
+
     drop(_keep_tx_alive);
     tokio::time::timeout(Duration::from_secs(15), handle)
         .await
