@@ -414,6 +414,10 @@ async fn writer_task(
 
 /// Per-connection RTSP state.
 struct ConnState {
+    /// True once any request on this connection passed the token check.
+    /// Subsequent requests (SETUP/PLAY/TEARDOWN/GET_PARAMETER) are trusted:
+    /// clients like ffprobe build those URLs from the token-less Content-Base.
+    authed: bool,
     session_id: Option<u32>,
     transport: Option<TransportSpec>,
     /// UDP socket pair created at SETUP (rtp, rtcp); rtcp is bound but unused
@@ -434,6 +438,7 @@ async fn connection_task(
     peer: SocketAddr,
 ) {
     let mut state = ConnState {
+        authed: false,
         session_id: None,
         transport: None,
         udp_socks: None,
@@ -455,19 +460,22 @@ async fn connection_task(
         let (path, query) = parse_target(&req.target);
         let cseq = header_get(&req.headers, "cseq").unwrap_or("0").to_string();
 
-        if !check_auth(
-            cfg.token.as_deref(),
-            query.get("token").map(String::as_str),
-            header_get(&req.headers, "authorization"),
-        ) {
-            let _ = writer.send(response_bytes(
-                401,
-                "Unauthorized",
-                &cseq,
-                &[("WWW-Authenticate", "Basic realm=\"hearthcam\"".to_string())],
-                None,
-            ));
-            continue;
+        if !state.authed {
+            if !check_auth(
+                cfg.token.as_deref(),
+                query.get("token").map(String::as_str),
+                header_get(&req.headers, "authorization"),
+            ) {
+                let _ = writer.send(response_bytes(
+                    401,
+                    "Unauthorized",
+                    &cseq,
+                    &[("WWW-Authenticate", "Basic realm=\"hearthcam\"".to_string())],
+                    None,
+                ));
+                continue;
+            }
+            state.authed = true;
         }
 
         let method = req.method.to_ascii_uppercase();
