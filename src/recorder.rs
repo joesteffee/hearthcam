@@ -362,41 +362,43 @@ async fn record_once(
                     break Outcome::Restart("ffmpeg exited");
                 }
                 let arrival = index_trailing_count(&dir, start_number);
-                let file_index = start_number + arrival;
-                let part = dir.join(part_name(file_index));
-                let deadline_hit = now_ms()
-                    > spawn_ms
-                        + arrival.saturating_add(1) * segment_secs * 1000
-                        + grace.as_millis() as u64;
-                match std::fs::metadata(&part) {
-                    Ok(meta) => {
-                        let quiet = meta
-                            .modified()
-                            .map(|mt| now_ms().saturating_sub(sys_to_ms(mt)) >= STABLE.as_millis() as u64)
-                            .unwrap_or(false);
-                        if quiet {
-                            if index_segment(db, camera, tier, &dir, y, m, d, spawn_ms, segment_secs, arrival, file_index) {
-                                *attempt = 0; // successful indexing resets backoff
-                            }
-                        } else if deadline_hit {
-                            tracing::warn!(
-                                camera, tier,
-                                part = %part.display(),
-                                "recorder: segment still open past deadline; treating ffmpeg as stalled"
-                            );
-                            break Outcome::Restart("segment stalled");
-                        }
+                let now = now_ms();
+                // The muxer closes each part as the next one starts. Index
+                // every part *below* the newest existing one once it has gone
+                // quiet; the newest part is still in flight and must not be
+                // renamed out from under a running ffmpeg. (This tick used to
+                // stat only start+arrival — the first *missing* file by
+                // definition — so closed parts were never indexed until a
+                // clean ffmpeg exit.)
+                for n in start_number..start_number + arrival.saturating_sub(1) {
+                    let p = dir.join(part_name(n));
+                    let quiet = std::fs::metadata(&p)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .map(|mt| now.saturating_sub(sys_to_ms(mt)) >= STABLE.as_millis() as u64)
+                        .unwrap_or(false);
+                    if quiet
+                        && index_segment(db, camera, tier, &dir, y, m, d, spawn_ms, segment_secs, n - start_number, n)
+                    {
+                        *attempt = 0; // successful indexing resets backoff
                     }
-                    Err(_) => {
-                        if deadline_hit {
-                            tracing::warn!(
-                                camera, tier,
-                                expected = %part.display(),
-                                "recorder: expected segment file missing past deadline; treating ffmpeg as dead"
-                            );
-                            break Outcome::Restart("segment missing");
-                        }
-                    }
+                }
+                let deadline_hit =
+                    now > spawn_ms + arrival.saturating_add(1) * segment_secs * 1000 + grace.as_millis() as u64;
+                if deadline_hit {
+                    // No new part has appeared for more than a segment plus
+                    // grace: ffmpeg died or the camera went silent.
+                    let expected = if arrival > 0 {
+                        dir.join(part_name(start_number + arrival - 1))
+                    } else {
+                        dir.join(part_name(start_number))
+                    };
+                    tracing::warn!(
+                        camera, tier,
+                        expected = %expected.display(),
+                        "recorder: no new segment past deadline; treating ffmpeg as dead"
+                    );
+                    break Outcome::Restart("segment missing");
                 }
             }
         }
