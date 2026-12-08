@@ -37,16 +37,20 @@ use tokio::process::Command;
 
 use crate::rtp::is_idr;
 use crate::ShutdownRx;
-use crate::TapFrame;
+use crate::{StreamKey, TapFrame};
 
-/// Broadcast hub of [`TapFrame`]s keyed by nothing (frames carry no key —
-/// consumers filter by subscribing to the right tap; see `StreamKey` docs).
+/// Broadcast hub of camera frames keyed by `(camera, tier)` ([`StreamKey`]).
+///
+/// The hub is a single global broadcast — one tap task per (camera, stream)
+/// publishes, and consumers (RTSP restream, HomeKit) filter on the key
+/// because the camera/tier a frame came from is lost at the demuxer. Frames
+/// are delivered as `(StreamKey, TapFrame)` pairs.
 ///
 /// Implementation: tokio broadcast channel. `publish` drops frames when no
 /// subscriber keeps up (lagging receivers get `RecvError::Lagged` and resync).
 #[derive(Clone)]
 pub struct TapHub {
-    tx: tokio::sync::broadcast::Sender<TapFrame>,
+    tx: tokio::sync::broadcast::Sender<(StreamKey, TapFrame)>,
 }
 
 impl TapHub {
@@ -57,17 +61,17 @@ impl TapHub {
     }
 
     /// Subscribe to the frame stream.
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<TapFrame> {
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<(StreamKey, TapFrame)> {
         self.tx.subscribe()
     }
 
-    /// Publish one frame (no-op when there are no subscribers or a receiver
-    /// is lagging).
-    pub fn publish(&self, frame: TapFrame) {
+    /// Publish one frame under a stream key (no-op when there are no
+    /// subscribers or a receiver is lagging).
+    pub fn publish(&self, key: StreamKey, frame: TapFrame) {
         // Ignore send errors: no subscribers, or a lagging receiver — the
         // frame is dropped for everyone; lagging consumers resync on the
         // next keyframe (they see RecvError::Lagged and continue).
-        let _ = self.tx.send(frame);
+        let _ = self.tx.send((key, frame));
     }
 }
 
@@ -116,6 +120,12 @@ pub struct TsDemuxer {
     /// Expected next continuity counter per PID (for error logging only).
     cc: HashMap<u16, u8>,
     pes: HashMap<u16, PesBuf>,
+}
+
+impl Default for TsDemuxer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TsDemuxer {
@@ -588,10 +598,10 @@ async fn pump_ts(
                 Err(e) => return PumpResult::Error(anyhow::Error::new(e)),
             }
         }
-        for pkt in chunk.chunks_exact(TS_SIZE) {
-            let arr: [u8; TS_SIZE] = pkt.try_into().expect("188-byte chunk");
+        for pkt in chunk.as_chunks::<TS_SIZE>().0 {
+            let arr: [u8; TS_SIZE] = *pkt;
             for frame in demux.push_packet(arr) {
-                hub.publish(frame);
+                hub.publish(StreamKey::new(camera, tier), frame);
                 frames += 1;
             }
         }
@@ -612,8 +622,13 @@ mod tests {
     fn hub_publish_subscribe_roundtrip() {
         let hub = TapHub::new(4);
         let mut rx = hub.subscribe();
-        hub.publish(TapFrame::Audio { aac: vec![1, 2, 3], pts_ms: 42 });
-        let f = rx.try_recv().expect("frame");
+        hub.publish(
+            StreamKey::new("front", "main"),
+            TapFrame::Audio { aac: vec![1, 2, 3], pts_ms: 42 },
+        );
+        let (key, f) = rx.try_recv().expect("frame");
+        assert_eq!(key.camera, "front");
+        assert_eq!(key.tier, "main");
         match f {
             TapFrame::Audio { aac, pts_ms } => {
                 assert_eq!(aac, vec![1, 2, 3]);
@@ -622,13 +637,15 @@ mod tests {
             _ => panic!("wrong frame kind"),
         }
         // Publish with no subscribers must not panic.
-        hub.publish(TapFrame::Video { nal: vec![], key: false, pts_ms: 0 });
+        hub.publish(
+            StreamKey::new("front", "main"),
+            TapFrame::Video { nal: vec![], key: false, pts_ms: 0 },
+        );
     }
 
     #[test]
-    #[allow(clippy::unnecessary_cast)]
-    // (the `as u8` casts below are deliberate: mirroring the production
-    // encoder layout bit-for-bit, which is what this test verifies)
+    // (The `as u8` casts inside are deliberate: they mirror the production
+    // encoder's bit layout bit-for-bit, which is what this test verifies.)
     fn pts_33_bit_parse() {
         // Encode per ISO 13818-1 and parse back: 90000 * 1.5s = 135000 ticks.
         let pts: u64 = 135_000;
@@ -651,9 +668,9 @@ mod tests {
             ((max >> 7) as u8),
             (((max as u8 & 0x7f) << 1) | 0x01),
         ];
-        #[allow(clippy::unnecessary_cast)]
-        // (The casts above are deliberate: mirroring the production
-        // encoder layout bit-for-bit.)
+        // (The casts in `b`/`mb` above are deliberate: they mirror the
+        // production encoder's bit layout bit-for-bit, which is what this
+        // test verifies.)
         assert_eq!(parse_pts_33(&mb), max);
     }
 

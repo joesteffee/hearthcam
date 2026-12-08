@@ -7,7 +7,7 @@
 use hearthcam::restream::{self, TransportSpec};
 use hearthcam::rtp;
 use hearthcam::tap::{TapHub, TsDemuxer};
-use hearthcam::TapFrame;
+use hearthcam::{StreamKey, TapFrame};
 
 const TS: usize = 188;
 
@@ -75,7 +75,7 @@ fn pat_packets(pmt_pid: u16) -> Vec<[u8; TS]> {
     // tsi(2)+ver(1)+sec(1)+last(1) + prog(4) + crc(4) = 13
     let _ = body_len;
     sec.push(0x30 | ((13 >> 8) as u8 & 0x0f));
-    sec.push(13 as u8);
+    sec.push(13_u8);
     sec.extend_from_slice(&[0x00, 0x01]); // transport_stream_id
     sec.push(0xc3); // version 0, current, section_number 0, last 0
     sec.push(0x00);
@@ -99,7 +99,7 @@ fn pmt_packets(video_pid: u16, audio_pid: u16) -> Vec<[u8; TS]> {
     // section_length counts from after the length field:
     // prog(2)+ver(1)+sec(1)+last(1)+pcr(2)+info_len(2) + es1(5) + es2(5) + crc(4) = 25
     sec.push(0x30 | ((25 >> 8) as u8 & 0x0f));
-    sec.push(25 as u8);
+    sec.push(25_u8);
     sec.extend_from_slice(&[0x00, 0x01]); // program_number
     sec.push(0xc1); // version 0 current, section 0, last
     sec.push(0x00);
@@ -390,12 +390,17 @@ fn ts_demux_garbage_and_lost_sync() {
 fn tap_hub_publish_and_subscribe() {
     let hub = TapHub::new(4);
     let mut rx = hub.subscribe();
-    hub.publish(TapFrame::Video {
-        nal: vec![0x65],
-        key: true,
-        pts_ms: 7,
-    });
-    let f = rx.try_recv().expect("frame");
+    hub.publish(
+        StreamKey::new("front", "main"),
+        TapFrame::Video {
+            nal: vec![0x65],
+            key: true,
+            pts_ms: 7,
+        },
+    );
+    let (key, f) = rx.try_recv().expect("frame");
+    assert_eq!(key.camera, "front");
+    assert_eq!(key.tier, "main");
     match f {
         TapFrame::Video { key, pts_ms, .. } => {
             assert!(key);
@@ -405,10 +410,13 @@ fn tap_hub_publish_and_subscribe() {
     }
     // Publishing with no subscribers must not panic.
     let hub2 = TapHub::new(2);
-    hub2.publish(TapFrame::Audio {
-        aac: vec![0],
-        pts_ms: 0,
-    });
+    hub2.publish(
+        StreamKey::new("front", "main"),
+        TapFrame::Audio {
+            aac: vec![0],
+            pts_ms: 0,
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +650,7 @@ fn rtsp_build_sdp_contents() {
     assert!(sdp.contains("a=range:npt=now-"));
     assert!(sdp.contains("a=control:*"));
     assert!(sdp.ends_with("\r\n"), "CRLF line endings");
-    assert!(!sdp.contains('\n') || sdp.replace("\r\n", "").contains('\n') == false);
+    assert!(!sdp.contains('\n') || !sdp.replace("\r\n", "").contains('\n'));
 }
 
 #[test]
@@ -743,8 +751,8 @@ async fn e2e_ffmpeg_mpegts_pipe_demux() {
         if n == 0 {
             break;
         }
-        for chunk in buf[..n].chunks_exact(TS) {
-            let Ok(pkt) = chunk.try_into() else { break };
+        for chunk in buf[..n].as_chunks::<TS>().0 {
+            let pkt: [u8; TS] = *chunk;
             for f in demux.push_packet(pkt) {
                 match f {
                     TapFrame::Video { key, .. } => {

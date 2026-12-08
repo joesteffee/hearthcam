@@ -331,7 +331,10 @@ async fn run_pump(
             }
             frame = rx.recv() => {
                 match frame {
-                    Ok(TapFrame::Video { nal, pts_ms, .. }) => {
+                    Ok((_, TapFrame::Video { nal, pts_ms, .. })) => {
+                        // All cameras share one AU pipeline today (the
+                        // HomeKit spike is single-camera; per-camera
+                        // filtering is the documented next step).
                         if let Some(t) = tc.as_mut() {
                             t.feed(&nal).await;
                         } else if video_pts != Some(pts_ms) {
@@ -354,7 +357,7 @@ async fn run_pump(
                             }
                         }
                     }
-                    Ok(TapFrame::Audio { aac, pts_ms }) => {
+                    Ok((_, TapFrame::Audio { aac, pts_ms })) => {
                         let _ = hapcam::send_audio_au(&sessions, &aac, pts_ms);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {

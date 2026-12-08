@@ -38,15 +38,15 @@
 //! - `Range: npt=<secs>-` on PLAY filters out frames older than the start;
 //!   video additionally waits for the first keyframe at/after that point
 //!   (there is no seekable buffer — the tap is live-only). `npt=now-`,
-//!   `smpte:*`, and absent Range all mean live edge.
+//!   `smpte:*`, and absent Range all mean live edge. SMPTE-style
+//!   `smpte=HH:MM:SS.mmm` ranges are honoured too (ffmpeg sends them).
 //! - Streams flagged `h265` in config are rejected with `415 Unsupported
 //!   Media Type` (the packetizer here is H.264-only).
-//! - Deviation (contract vs. reality): `TapFrame` carries no camera/tier key
-//!   and the [`crate::tap::TapHub`] is a single global broadcast, so per-client
-//!   (camera, tier) filtering is impossible inside restream; every session
-//!   receives all published frames. Correct for single-camera deployments;
-//!   multi-camera needs keying added to `TapFrame` (reported, not done — the
-//!   hub is in a file this module does not own).
+//! - The hub publishes `(StreamKey, TapFrame)` pairs; each session keeps
+//!   only the frames whose key matches the (camera, tier) it DESCRIBEd.
+//!   Without the key, a multi-camera deployment interleaved every stream
+//!   into every session (observed live: DTS chaos — each camera's
+//!   multi-day-uptime PTS arrived out of order).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -60,7 +60,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::config::{CameraConfig, RestreamConfig};
 use crate::rtp::{self, DEFAULT_MTU, PT_AUDIO, PT_VIDEO};
 use crate::tap::TapHub;
-use crate::{ShutdownRx, TapFrame};
+use crate::{ShutdownRx, StreamKey, TapFrame};
 
 /// Video RTP clock rate (Hz), per H.264 RFC 6184.
 pub const VIDEO_CLOCK: u64 = 90_000;
@@ -451,6 +451,9 @@ struct ConnState {
     /// Subsequent requests (SETUP/PLAY/TEARDOWN/GET_PARAMETER) are trusted:
     /// clients like ffprobe build those URLs from the token-less Content-Base.
     authed: bool,
+    /// (camera, tier) of the stream this connection DESCRIBEd — the pump
+    /// keeps only hub frames under this key.
+    stream_key: Option<StreamKey>,
     session_id: Option<u32>,
     transport: Option<TransportSpec>,
     /// UDP socket pair created at SETUP (rtp, rtcp); rtcp is bound but unused
@@ -472,6 +475,7 @@ async fn connection_task(
 ) {
     let mut state = ConnState {
         authed: false,
+        stream_key: None,
         session_id: None,
         transport: None,
         udp_socks: None,
@@ -536,6 +540,7 @@ async fn connection_task(
                     continue;
                 }
                 let sid = state.session_id.unwrap_or(0);
+                state.stream_key = Some(StreamKey::new(camera.name.clone(), tier.tier.clone()));
                 let sdp = build_sdp(sid, &camera.name, &tier.tier);
                 let mut extra = vec![
                     ("Content-Type", "application/sdp".to_string()),
@@ -627,6 +632,15 @@ async fn connection_task(
                     .and_then(parse_npt_range_ms);
                 // Start the frame pump once.
                 if state.cancel_tx.is_none() {
+                    let Some(key) = state.stream_key.clone() else {
+                        // No DESCRIBE on this connection (lenient PLAY):
+                        // can't filter — refuse instead of interleaving
+                        // every camera's frames into one session.
+                        let _ = writer.send(response_bytes(
+                            454, "Session Not Found", &cseq, &[], None,
+                        ));
+                        continue;
+                    };
                     let (ctx, crx) = watch::channel(false);
                     state.cancel_tx = Some(ctx);
                     let rx = hub.subscribe();
@@ -650,7 +664,9 @@ async fn connection_task(
                             }
                         }
                     };
-                    tokio::spawn(pump_task(rx, writer.clone(), pump_transport, start_ms, crx));
+                    tokio::spawn(pump_task(
+                        rx, key, writer.clone(), pump_transport, start_ms, crx,
+                    ));
                 }
                 let sid = state.session_id.expect("session set");
                 let mut extra = vec![("Session", format!("{sid};timeout=60"))];
@@ -798,6 +814,11 @@ async fn send_rtp(
 
 /// Pump frames from the hub to one client until cancel, TEARDOWN, or lag-out.
 ///
+/// Frames arrive on the global hub as `(StreamKey, TapFrame)` pairs; only the
+/// frames whose key matches the connection's DESCRIBEd stream are sent
+/// (multi-camera deployments otherwise interleave every tap into one
+/// session).
+///
 /// Buffers video packets per access unit (grouped by `pts_ms`) so the marker
 /// bit lands on the last packet of an AU; flushes the previous AU when the
 /// next one starts. Audio AUs go out immediately as single packets.
@@ -812,7 +833,8 @@ async fn send_rtp(
 /// from the same clock, so a shared base keeps them comparable); rebasing
 /// per stream would drift them apart by their first-PTS offset.
 async fn pump_task(
-    mut rx: broadcast::Receiver<TapFrame>,
+    mut rx: broadcast::Receiver<(StreamKey, TapFrame)>,
+    key: StreamKey,
     writer: mpsc::UnboundedSender<Vec<u8>>,
     transport: PumpTransport,
     start_ms: Option<u64>,
@@ -835,7 +857,12 @@ async fn pump_task(
     loop {
         let frame = tokio::select! {
             r = rx.recv() => match r {
-                Ok(f) => f,
+                Ok((fk, f)) => {
+                    if fk != key {
+                        continue; // another camera/tier — not ours
+                    }
+                    f
+                }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(skipped = n, "restream: client lagged, resyncing on next keyframe");
                     continue;
