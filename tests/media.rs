@@ -524,6 +524,14 @@ fn rtsp_parse_transport() {
             client_rtp_port: 5000
         })
     );
+    // ffprobe/libcurl send the explicit `RTP/AVP/UDP` profile; it must be
+    // accepted (live 461 otherwise).
+    assert_eq!(
+        restream::parse_transport("RTP/AVP/UDP;unicast;client_port=20018-20019"),
+        Some(TransportSpec::Udp {
+            client_rtp_port: 20018
+        })
+    );
     // TCP without interleaved → unsupported.
     assert!(restream::parse_transport("RTP/AVP/TCP;unicast").is_none());
     // Multicast profile → unsupported.
@@ -578,7 +586,7 @@ fn rtsp_build_sdp_contents() {
     assert!(sdp.contains("a=rtpmap:96 H264/90000"));
     assert!(sdp.contains("a=fmtp:96 packetization-mode=1"));
     assert!(sdp.contains("m=audio 0 RTP/AVP 97"));
-    assert!(sdp.contains("a=rtpmap:97 MPEG4-GENERIC/16000"));
+    assert!(sdp.contains("a=rtpmap:97 MPEG4-GENERIC/16000/1"));
     assert!(sdp.contains("mode=AAC-hbr"));
     assert!(sdp.contains("config=1388"));
     assert!(sdp.contains("a=range:npt=now-"));

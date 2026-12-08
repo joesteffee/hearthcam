@@ -166,7 +166,12 @@ impl TsDemuxer {
             }
             _ => {}
         }
-        self.cc.insert(pid, (cc + 1) & 0x0f);
+        // Only advance the expected counter for packets that actually carry
+        // payload: adaptation-only packets do not increment the CC.
+        let has_payload = afc == 0x01 || afc == 0x03;
+        if has_payload {
+            self.cc.insert(pid, (cc + 1) & 0x0f);
+        }
 
         if pid == 0 {
             self.handle_pat(payload, &mut out);

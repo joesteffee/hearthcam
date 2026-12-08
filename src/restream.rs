@@ -186,6 +186,9 @@ pub enum TransportSpec {
 pub fn parse_transport(header: &str) -> Option<TransportSpec> {
     let mut parts = header.split(';');
     let profile = parts.next()?.trim().to_ascii_lowercase();
+    // ffprobe/libcurl send `RTP/AVP/UDP` (and some clients `RTP/AVP/TCP`);
+    // the bare profiles `RTP/AVP` (UDP) and `RTP/AVP/TCP` are accepted too.
+    let udp_profile = profile == "rtp/avp" || profile == "rtp/avp/udp";
     let mut interleaved: Option<(u16, u16)> = None;
     let mut client_port: Option<u16> = None;
     for param in parts {
@@ -217,7 +220,7 @@ pub fn parse_transport(header: &str) -> Option<TransportSpec> {
     if profile == "rtp/avp/tcp" {
         let (video_ch, audio_ch) = interleaved?;
         Some(TransportSpec::TcpInterleaved { video_ch, audio_ch })
-    } else if profile == "rtp/avp" {
+    } else if udp_profile {
         Some(TransportSpec::Udp {
             client_rtp_port: client_port?,
         })
@@ -314,7 +317,7 @@ pub fn build_sdp(session_id: u32, camera: &str, tier: &str) -> String {
          a=fmtp:{PT_VIDEO} packetization-mode=1\r\n\
          a=control:trackID=0\r\n\
          m=audio 0 RTP/AVP {PT_AUDIO}\r\n\
-         a=rtpmap:{PT_AUDIO} MPEG4-GENERIC/{AUDIO_CLOCK}\r\n\
+         a=rtpmap:{PT_AUDIO} MPEG4-GENERIC/16000/1\r\n\
          a=fmtp:{PT_AUDIO} streamtype=5; profile-level-id=2; mode=AAC-hbr; sizelength=13; indexlength=3; indexdeltalength=3; config={AAC_CONFIG_HEX}\r\n\
          a=control:trackID=1\r\n"
     )
