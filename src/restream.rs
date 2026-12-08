@@ -63,10 +63,10 @@ use crate::tap::TapHub;
 use crate::{ShutdownRx, TapFrame};
 
 /// Video RTP clock rate (Hz), per H.264 RFC 6184.
-const VIDEO_CLOCK: u64 = 90_000;
+pub const VIDEO_CLOCK: u64 = 90_000;
 /// Audio RTP clock rate (Hz) for MPEG4-GENERIC/AAC — the sample rate
 /// (RFC 3640); matches the tap's `-ar 16000`.
-const AUDIO_CLOCK: u64 = 16_000;
+pub const AUDIO_CLOCK: u64 = 16_000;
 /// AudioSpecificConfig (hex) for AAC-LC, 16 kHz, mono — fed to RFC 3640
 /// clients via `a=fmtp:97 ... config=...`.
 const AAC_CONFIG_HEX: &str = "1388";
@@ -127,7 +127,7 @@ pub fn parse_request_head(buf: &[u8]) -> Option<RequestHead> {
             }
         })?;
     let text = std::str::from_utf8(&buf[..sep]).ok()?;
-    let mut lines = text.split(|c| c == '\r' || c == '\n').filter(|l| !l.is_empty());
+    let mut lines = text.split(|c| matches!(c, '\r' | '\n')).filter(|l| !l.is_empty());
     let (method, target, version) = parse_request_line(lines.next()?)?;
     let mut headers = Vec::new();
     for line in lines {
@@ -771,6 +771,16 @@ async fn send_rtp(
 /// Buffers video packets per access unit (grouped by `pts_ms`) so the marker
 /// bit lands on the last packet of an AU; flushes the previous AU when the
 /// next one starts. Audio AUs go out immediately as single packets.
+///
+/// RTP timestamps are REBASED to the first PTS seen per stream (see
+/// `rebase_base`): source PTS is camera uptime, and a multi-day uptime
+/// overflows the 32-bit timestamp field when scaled by the clock — the
+/// wrapped values jump discontinuously and clients reject the stream with
+/// negative/increasing-DTS errors (observed live: ffprobe muxed only the
+/// audio, dropped every video packet with "DTS ... invalid dropping").
+/// One base per session for both streams (the source muxes video+audio
+/// from the same clock, so a shared base keeps them comparable); rebasing
+/// per stream would drift them apart by their first-PTS offset.
 async fn pump_task(
     mut rx: broadcast::Receiver<TapFrame>,
     writer: mpsc::UnboundedSender<Vec<u8>>,
@@ -787,6 +797,10 @@ async fn pump_task(
     // With a start time, wait for the first keyframe at/after it (no seeking
     // possible — live-only source).
     let mut video_started = start_ms.is_none();
+    // Shared base for both streams: set from the first PTS frame that
+    // survives the start filter (a late-start session skips old frames
+    // before this point, so the base lands near the first sent frame).
+    let mut base: Option<u64> = None;
 
     loop {
         let frame = tokio::select! {
@@ -814,12 +828,13 @@ async fn pump_task(
                         video_started = true;
                     }
                 }
+                let base_ms = rebase_base(&mut base, pts_ms);
                 // New AU? Flush the previous one with its marker bit.
                 if pending_pts != Some(pts_ms) {
                     flush_pending(&mut pending, &writer, &transport).await;
                     pending_pts = Some(pts_ms);
                 }
-                let ts = ((pts_ms.wrapping_mul(VIDEO_CLOCK)) & 0xffff_ffff) as u32;
+                let ts = crate::homekit::rtp_ts(pts_ms, base_ms, VIDEO_CLOCK as u32);
                 for payload in rtp::h264_nal_to_rtp_payloads(&nal, DEFAULT_MTU) {
                     seq_v = seq_v.wrapping_add(1);
                     let hdr = rtp::rtp_header(PT_VIDEO, false, ts, ssrc_v, seq_v);
@@ -833,6 +848,7 @@ async fn pump_task(
                 if start_ms.is_some_and(|start| pts_ms + 100 < start) {
                     continue;
                 }
+                let base_ms = rebase_base(&mut base, pts_ms);
                 flush_pending(&mut pending, &writer, &transport).await;
                 pending_pts = None;
                 // The SDP advertises RFC 3640 AAC-hbr (sizelength=13), so the
@@ -846,7 +862,7 @@ async fn pump_task(
                 }
                 let payload = crate::homekit::aac_au_to_rtp_payload(&aac);
                 seq_a = seq_a.wrapping_add(1);
-                let ts = ((pts_ms.wrapping_mul(AUDIO_CLOCK)) & 0xffff_ffff) as u32;
+                let ts = crate::homekit::rtp_ts(pts_ms, base_ms, AUDIO_CLOCK as u32);
                 let hdr = rtp::rtp_header(PT_AUDIO, true, ts, ssrc_a, seq_a);
                 let mut pkt = Vec::with_capacity(12 + payload.len());
                 pkt.extend_from_slice(&hdr);
@@ -857,6 +873,16 @@ async fn pump_task(
     }
     // Flush whatever AU was in flight.
     flush_pending(&mut pending, &writer, &transport).await;
+}
+
+/// Set the shared rebase base from the first PTS seen, or keep the existing
+/// one. Returns the base to use for this frame. `base` is `Option<u64>` so
+/// the helper is unit-testable without touching the pump's state machine.
+pub fn rebase_base(base: &mut Option<u64>, pts_ms: u64) -> u64 {
+    if base.is_none() {
+        *base = Some(pts_ms);
+    }
+    base.unwrap()
 }
 
 /// Send buffered video packets, setting the marker bit on the last one.

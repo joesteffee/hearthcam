@@ -539,6 +539,47 @@ fn rtsp_parse_transport() {
 }
 
 #[test]
+fn restream_rebase_base() {
+    // The DTS-bug regression: source PTS is camera uptime (multi-day), and
+    // the raw pts*clock computation overflows the 32-bit RTP timestamp
+    // field, producing wrapped/discontinuous timestamps that clients reject
+    // ("DTS ... invalid dropping", video never muxed). The pump must rebase
+    // to the first PTS seen per session.
+    //
+    // First frame sets the base; later frames keep it (monotonic timestamps,
+    // small values).
+    let mut base: Option<u64> = None;
+    let first = restream::rebase_base(&mut base, 267_612_000); // ~3.1 days uptime
+    assert_eq!(first, 267_612_000);
+    assert_eq!(base, Some(267_612_000));
+
+    let later = restream::rebase_base(&mut base, 267_612_010); // +10 s
+    assert_eq!(later, 267_612_000);
+
+    // Rebased video timestamp is small and monotonic (no 32-bit wrap):
+    // raw pts*90 for a 3.1-day uptime would be ~2.4e10 and wrap.
+    let ts0 = hearthcam::homekit::rtp_ts(267_612_000, first, restream::VIDEO_CLOCK as u32);
+    let ts10 = hearthcam::homekit::rtp_ts(267_612_010, first, restream::VIDEO_CLOCK as u32);
+    assert_eq!(ts0, 0);
+    // rtp_ts computes (pts - base) * clock / 1000 → 10 s * 90 = 900 ticks
+    // (the 90 kHz clock is applied to seconds, not ms).
+    assert_eq!(ts10, 900);
+    assert!(ts0 < ts10, "rebased timestamps must be monotonic");
+
+    // Audio shares the same base so video/audio stay comparable.
+    let ats0 = hearthcam::homekit::rtp_ts(267_612_000, first, restream::AUDIO_CLOCK as u32);
+    let ats10 = hearthcam::homekit::rtp_ts(267_612_010, first, restream::AUDIO_CLOCK as u32);
+    assert_eq!(ats0, 0);
+    assert_eq!(ats10, 160); // 10 s * 16 kHz / 1000
+
+    // A fresh session (fresh base) starts from zero again.
+    let mut base2: Option<u64> = None;
+    let b2 = restream::rebase_base(&mut base2, 5_000);
+    assert_eq!(b2, 5_000);
+    assert_eq!(hearthcam::homekit::rtp_ts(5_000, b2, restream::VIDEO_CLOCK as u32), 0);
+}
+
+#[test]
 fn rtsp_parse_npt_range() {
     assert_eq!(restream::parse_npt_range_ms("npt=12.5-"), Some(12_500));
     assert_eq!(restream::parse_npt_range_ms("npt=0-"), Some(0));

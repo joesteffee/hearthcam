@@ -468,6 +468,7 @@ async fn record_once(
 
 /// After a clean ffmpeg exit, rename+index any part files the muxer closed
 /// but the poll loop had not reached yet.
+#[allow(clippy::too_many_arguments)] // mirrors the recorder's own spawn context
 fn index_trailing(
     db: &Db,
     camera: &str,
@@ -487,10 +488,10 @@ fn index_trailing(
     let mut n = start_number;
     while n <= max && n.saturating_sub(start_number) <= 4096 {
         let part = dir.join(part_name(n));
-        if part.exists() {
-            if !index_segment(db, camera, tier, dir, y, m, d, spawn_ms, segment_secs, n - start_number, n) {
-                break;
-            }
+        if part.exists()
+            && !index_segment(db, camera, tier, dir, y, m, d, spawn_ms, segment_secs, n - start_number, n)
+        {
+            break;
         }
         n += 1;
     }
@@ -499,6 +500,7 @@ fn index_trailing(
 /// Rename one closed `.part` segment into place and insert its DB row.
 /// Returns true on success (the row insert may still fail — the orphan
 /// sweep then reclaims the file; we still advance past it).
+#[allow(clippy::too_many_arguments)] // mirrors the recorder's own spawn context
 fn index_segment(
     db: &Db,
     camera: &str,

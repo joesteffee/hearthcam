@@ -199,12 +199,10 @@ impl TsDemuxer {
         while pos + 4 <= end {
             let program_number = u16::from(t[pos]) << 8 | u16::from(t[pos + 1]);
             let prog_pid = u16::from(t[pos + 2] & 0x1f) << 8 | u16::from(t[pos + 3]);
-            if program_number != 0 {
-                if self.pmt_pid != Some(prog_pid) {
-                    tracing::info!(pmt_pid = prog_pid, "ts: PAT updated PMT PID");
-                    self.reset_streams();
-                    self.pmt_pid = Some(prog_pid);
-                }
+            if program_number != 0 && self.pmt_pid != Some(prog_pid) {
+                tracing::info!(pmt_pid = prog_pid, "ts: PAT updated PMT PID");
+                self.reset_streams();
+                self.pmt_pid = Some(prog_pid);
             }
             pos += 4;
         }
@@ -254,11 +252,9 @@ impl TsDemuxer {
     /// PES reassembly for a known video/audio PID.
     fn handle_pes(&mut self, pid: u16, pusi: bool, payload: &[u8], out: &mut Vec<TapFrame>) {
         let entry = self.pes.entry(pid).or_default();
-        if pusi {
-            if !entry.buf.is_empty() {
-                // Previous PES never completed (truncated): flush what we have.
-                Self::flush_pes(pid, entry, self.video_pid == Some(pid), out);
-            }
+        if pusi && !entry.buf.is_empty() {
+            // Previous PES never completed (truncated): flush what we have.
+            Self::flush_pes(pid, entry, self.video_pid == Some(pid), out);
             // NOTE: PES payloads in MPEG-TS carry NO pointer_field (unlike
             // PSI sections); the PES start code begins at payload[0].
         }
