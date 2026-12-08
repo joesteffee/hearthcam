@@ -587,10 +587,21 @@ async fn connection_task(
                 // track via the control URL the SDP handed out
                 // (`…/trackID=0` video, `…/trackID=1` audio). One SETUP per
                 // track; the pump later reads both back out of `state.tracks`.
-                let track_id = query
-                    .get("trackID")
-                    .or_else(|| query.get("trackid"))
-                    .and_then(|v| v.trim().parse::<u8>().ok())
+                //
+                // The trackID may arrive in the query string OR as the last
+                // path segment (RFC 2326 §10.3: the control URL is the
+                // Content-Base + the SDP's a=control, which typically ends
+                // with `/trackID=N` — clients send exactly that, with no
+                // query). Check both; path takes precedence when present.
+                let track_id = path
+                    .rsplit_once("trackID=")
+                    .and_then(|(_, v)| v.trim().parse::<u8>().ok())
+                    .or_else(|| {
+                        query
+                            .get("trackID")
+                            .or_else(|| query.get("trackid"))
+                            .and_then(|v| v.trim().parse::<u8>().ok())
+                    })
                     .unwrap_or(0);
                 let udp_socks = match spec {
                     TransportSpec::TcpInterleaved { .. } => None,
