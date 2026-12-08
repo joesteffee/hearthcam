@@ -940,6 +940,16 @@ async fn pump_task(
     // survives the start filter (a late-start session skips old frames
     // before this point, so the base lands near the first sent frame).
     let mut base: Option<u64> = None;
+    // Cache of the latest SPS and PPS NAL units. A new subscriber joining
+    // mid-GOP receives no decodable frames until the next keyframe (which
+    // can be seconds away). We re-emit the cached SPS+PPS immediately
+    // before each keyframe so the client can initialise its decoder without
+    // waiting for the next in-band config.
+    let mut cached_sps: Option<Vec<u8>> = None;
+    let mut cached_pps: Option<Vec<u8>> = None;
+    // For live (no start_ms) sessions: hold all video until we have seen
+    // at least one SPS, one PPS, and one IDR — then flush everything.
+    let mut waiting_for_keyframe = start_ms.is_none();
 
     loop {
         let frame = tokio::select! {
@@ -961,6 +971,53 @@ async fn pump_task(
 
         match frame {
             TapFrame::Video { nal, key, pts_ms } => {
+                // Cache SPS/PPS as they arrive (for re-emission to new
+                // subscribers and before each keyframe).
+                if rtp::is_sps(&nal) {
+                    cached_sps = Some(nal.clone());
+                } else if rtp::is_pps(&nal) {
+                    cached_pps = Some(nal.clone());
+                }
+
+                // Live session: hold video until we have SPS+PPS+IDR so the
+                // client gets a complete decoder initialisation burst.
+                if waiting_for_keyframe {
+                    if !key {
+                        continue; // wait for a keyframe
+                    }
+                    // We have an IDR — but do we also have SPS+PPS cached?
+                    if cached_sps.is_none() || cached_pps.is_none() {
+                        // Keep waiting: the camera may not have sent config
+                        // NALs yet (some cameras only send them with IDR).
+                        continue;
+                    }
+                    waiting_for_keyframe = false;
+                    // Re-emit cached SPS+PPS before the IDR so the client
+                    // has decoder params in hand.
+                    let base_ms = rebase_base(&mut base, pts_ms);
+                    if let Some(sps) = &cached_sps {
+                        for payload in rtp::h264_nal_to_rtp_payloads(sps, DEFAULT_MTU) {
+                            seq_v = seq_v.wrapping_add(1);
+                            let hdr = rtp::rtp_header(PT_VIDEO, false, crate::homekit::rtp_ts(pts_ms, base_ms, VIDEO_CLOCK as u32), ssrc_v, seq_v);
+                            let mut pkt = Vec::with_capacity(12 + payload.len());
+                            pkt.extend_from_slice(&hdr);
+                            pkt.extend_from_slice(&payload);
+                            pending.push(pkt);
+                        }
+                    }
+                    if let Some(pps) = &cached_pps {
+                        for payload in rtp::h264_nal_to_rtp_payloads(pps, DEFAULT_MTU) {
+                            seq_v = seq_v.wrapping_add(1);
+                            let hdr = rtp::rtp_header(PT_VIDEO, false, crate::homekit::rtp_ts(pts_ms, base_ms, VIDEO_CLOCK as u32), ssrc_v, seq_v);
+                            let mut pkt = Vec::with_capacity(12 + payload.len());
+                            pkt.extend_from_slice(&hdr);
+                            pkt.extend_from_slice(&payload);
+                            pending.push(pkt);
+                        }
+                    }
+                    // Fall through to send the IDR itself below.
+                }
+
                 if let Some(start) = start_ms {
                     if pts_ms + 1000 < start {
                         continue; // clearly before the requested point
