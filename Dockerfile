@@ -5,6 +5,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 COPY src ./src
+# src/web.rs include_str!()s ../web/static/* — the web tree is a build input.
+COPY web ./web
 RUN cargo build --release --locked
 
 # Runtime stage: Debian slim + ffmpeg with NVENC/NVDEC/ffnvcodec.
