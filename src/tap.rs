@@ -51,13 +51,20 @@ use crate::{StreamKey, TapFrame};
 #[derive(Clone)]
 pub struct TapHub {
     tx: tokio::sync::broadcast::Sender<(StreamKey, TapFrame)>,
+    /// Shared cache of the latest SPS/PPS NAL units per stream key.
+    /// New subscribers can request these immediately instead of waiting
+    /// for the camera to send them again (which can be 30-60 seconds).
+    config_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<StreamKey, (Vec<u8>, Vec<u8>)>>>,
 }
 
 impl TapHub {
     /// New hub with the given lag capacity.
     pub fn new(capacity: usize) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel(capacity);
-        Self { tx }
+        Self {
+            tx,
+            config_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
     }
 
     /// Subscribe to the frame stream.
@@ -68,10 +75,34 @@ impl TapHub {
     /// Publish one frame under a stream key (no-op when there are no
     /// subscribers or a receiver is lagging).
     pub fn publish(&self, key: StreamKey, frame: TapFrame) {
+        // Cache SPS/PPS as they arrive so new subscribers can get them
+        // immediately without waiting for the camera to re-send.
+        if let TapFrame::Video { nal, .. } = &frame {
+            if crate::rtp::is_sps(nal) || crate::rtp::is_pps(nal) {
+                if let Ok(mut cache) = self.config_cache.lock() {
+                    let entry = cache.entry(key.clone()).or_insert_with(|| (Vec::new(), Vec::new()));
+                    if crate::rtp::is_sps(nal) {
+                        entry.0 = nal.clone();
+                    } else {
+                        entry.1 = nal.clone();
+                    }
+                }
+            }
+        }
         // Ignore send errors: no subscribers, or a lagging receiver — the
         // frame is dropped for everyone; lagging consumers resync on the
         // next keyframe (they see RecvError::Lagged and continue).
         let _ = self.tx.send((key, frame));
+    }
+
+    /// Get the cached SPS and PPS for a stream key, if available.
+    /// Returns `(sps, pps)` where either may be empty if not yet seen.
+    pub fn get_config(&self, key: &StreamKey) -> (Vec<u8>, Vec<u8>) {
+        if let Ok(cache) = self.config_cache.lock() {
+            cache.get(key).cloned().unwrap_or_default()
+        } else {
+            (Vec::new(), Vec::new())
+        }
     }
 }
 

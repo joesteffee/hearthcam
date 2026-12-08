@@ -743,7 +743,7 @@ async fn connection_task(
                         },
                     };
                     tokio::spawn(pump_task(
-                        rx, key, writer.clone(), pump_transport, start_ms, crx,
+                        rx, key, writer.clone(), pump_transport, start_ms, crx, hub.clone(),
                     ));
                 }
                 let sid = state.session_id.expect("session set");
@@ -926,6 +926,7 @@ async fn pump_task(
     transport: PumpTransport,
     start_ms: Option<u64>,
     mut cancel_rx: watch::Receiver<bool>,
+    hub: TapHub,
 ) {
     let mut seq_v: u16 = rand::random();
     let mut seq_a: u16 = rand::random();
@@ -950,6 +951,16 @@ async fn pump_task(
     // For live (no start_ms) sessions: hold all video until we have seen
     // at least one SPS, one PPS, and one IDR — then flush everything.
     let mut waiting_for_keyframe = start_ms.is_none();
+    // Try to get cached SPS/PPS from the hub immediately (shared across
+    // all subscribers). This lets a new client decode right away even if
+    // the camera hasn't sent config NALs in the last 30-60 seconds.
+    let (hub_sps, hub_pps) = hub.get_config(&key);
+    if !hub_sps.is_empty() {
+        cached_sps = Some(hub_sps);
+    }
+    if !hub_pps.is_empty() {
+        cached_pps = Some(hub_pps);
+    }
 
     loop {
         let frame = tokio::select! {
