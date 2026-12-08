@@ -832,12 +832,22 @@ async fn pump_task(
                 }
                 flush_pending(&mut pending, &writer, &transport).await;
                 pending_pts = None;
+                // The SDP advertises RFC 3640 AAC-hbr (sizelength=13), so the
+                // payload must carry the AU header — raw AUs make clients fail
+                // with "Error parsing AU headers". Oversized AUs are skipped
+                // (tap AUs are ~200 B at 32 kbps; the 13-bit field caps at
+                // 8191).
+                if aac.len() > 0x1FFF {
+                    tracing::warn!(bytes = aac.len(), "restream: AAC AU too large for RFC 3640 13-bit size; dropping");
+                    continue;
+                }
+                let payload = crate::homekit::aac_au_to_rtp_payload(&aac);
                 seq_a = seq_a.wrapping_add(1);
                 let ts = ((pts_ms.wrapping_mul(AUDIO_CLOCK)) & 0xffff_ffff) as u32;
                 let hdr = rtp::rtp_header(PT_AUDIO, true, ts, ssrc_a, seq_a);
-                let mut pkt = Vec::with_capacity(12 + aac.len());
+                let mut pkt = Vec::with_capacity(12 + payload.len());
                 pkt.extend_from_slice(&hdr);
-                pkt.extend_from_slice(&aac);
+                pkt.extend_from_slice(&payload);
                 send_rtp(&writer, &transport, false, &pkt).await;
             }
         }
