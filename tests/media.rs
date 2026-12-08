@@ -511,6 +511,17 @@ fn rtsp_parse_target() {
     assert_eq!(path, "/cam1/main");
     assert_eq!(q.get("token").map(String::as_str), Some("abc"));
 
+    // Per-track SETUP targets: the client appends `trackID=N` to the
+    // Content-Base, so the path carries it and the query stays empty.
+    let (path, q) = restream::parse_target("rtsp://host:8554/cam1/main/trackID=0");
+    assert_eq!(path, "/cam1/main/trackID=0");
+    assert!(q.is_empty());
+
+    // Some clients put it in the query instead.
+    let (path, q) = restream::parse_target("rtsp://host:8554/cam1/main?trackID=1");
+    assert_eq!(path, "/cam1/main");
+    assert_eq!(q.get("trackID").map(String::as_str), Some("1"));
+
     let (path, q) = restream::parse_target("/cam1/high");
     assert_eq!(path, "/cam1/high");
     assert!(q.is_empty());

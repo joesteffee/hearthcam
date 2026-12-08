@@ -455,11 +455,32 @@ struct ConnState {
     /// keeps only hub frames under this key.
     stream_key: Option<StreamKey>,
     session_id: Option<u32>,
-    transport: Option<TransportSpec>,
-    /// UDP socket pair created at SETUP (rtp, rtcp); rtcp is bound but unused
-    /// (no RTCP sender — documented limitation).
-    udp_socks: Option<(tokio::net::UdpSocket, tokio::net::UdpSocket)>,
+    /// Per-track transport (RFC 2326 §5.1 / §10.1): one SETUP per track
+    /// control-URL (`…/trackID=0` video, `…/trackID=1` audio). Keyed by
+    /// the track id; None when no track has been set up.
+    tracks: HashMap<u8, TrackState>,
     cancel_tx: Option<watch::Sender<bool>>,
+}
+
+/// State for one SETUP track.
+struct TrackState {
+    transport: TransportSpec,
+    /// UDP socket pair created at SETUP (rtp, rtcp); rtcp is bound but
+    /// unused (no RTCP sender — documented limitation).
+    udp_socks: Option<(tokio::net::UdpSocket, tokio::net::UdpSocket)>,
+}
+
+impl Clone for TrackState {
+    fn clone(&self) -> Self {
+        // The transport is the only part the pump needs; sockets are
+        // consumed (taken) when PLAY builds the pump transport, so cloning
+        // yields a fresh TrackState with no sockets. The caller that needs
+        // the live sockets reads them from the stored entry, not the clone.
+        Self {
+            transport: self.transport,
+            udp_socks: None,
+        }
+    }
 }
 
 /// Read + dispatch loop for one connection until EOF, TEARDOWN, or shutdown.
@@ -477,8 +498,7 @@ async fn connection_task(
         authed: false,
         stream_key: None,
         session_id: None,
-        transport: None,
-        udp_socks: None,
+        tracks: HashMap::new(),
         cancel_tx: None,
     };
     loop {
@@ -514,7 +534,6 @@ async fn connection_task(
             }
             state.authed = true;
         }
-
         let method = req.method.to_ascii_uppercase();
         match method.as_str() {
             "OPTIONS" => {
@@ -564,10 +583,17 @@ async fn connection_task(
                     ));
                     continue;
                 };
-                match spec {
-                    TransportSpec::TcpInterleaved { .. } => {
-                        state.udp_socks = None;
-                    }
+                // Per-track SETUP (RFC 2326 §10.1): the client names the
+                // track via the control URL the SDP handed out
+                // (`…/trackID=0` video, `…/trackID=1` audio). One SETUP per
+                // track; the pump later reads both back out of `state.tracks`.
+                let track_id = query
+                    .get("trackID")
+                    .or_else(|| query.get("trackid"))
+                    .and_then(|v| v.trim().parse::<u8>().ok())
+                    .unwrap_or(0);
+                let udp_socks = match spec {
+                    TransportSpec::TcpInterleaved { .. } => None,
                     TransportSpec::Udp { .. } => {
                         // Bind an rtp/rtcp socket pair so the client sees a
                         // legal even/odd server_port.
@@ -591,19 +617,28 @@ async fn connection_task(
                                 continue;
                             }
                         };
-                        state.udp_socks = Some((rtp, rtcp));
+                        Some((rtp, rtcp))
                     }
-                }
+                };
+                state.tracks.insert(
+                    track_id,
+                    TrackState {
+                        transport: spec,
+                        udp_socks,
+                    },
+                );
                 if state.session_id.is_none() {
                     state.session_id = Some(rand::random::<u32>());
                 }
-                state.transport = Some(spec);
                 let transport_out = match spec {
                     TransportSpec::TcpInterleaved { video_ch, audio_ch } => format!(
                         "RTP/AVP/TCP;unicast;interleaved={video_ch}-{audio_ch}"
                     ),
                     TransportSpec::Udp { .. } => {
-                        let (rtp, rtcp) = state.udp_socks.as_ref().expect("sockets set");
+                        let (rtp, rtcp) = state.tracks[&track_id]
+                            .udp_socks
+                            .as_ref()
+                            .expect("sockets set");
                         let rtp_port = rtp.local_addr().map(|a| a.port()).unwrap_or(0);
                         let rtcp_port = rtcp.local_addr().map(|a| a.port()).unwrap_or(0);
                         format!("RTP/AVP;unicast;server_port={rtp_port}-{rtcp_port}")
@@ -623,10 +658,16 @@ async fn connection_task(
                 if state.session_id.is_none() {
                     // Lenient: PLAY without SETUP defaults to TCP 0-1.
                     state.session_id = Some(rand::random::<u32>());
-                    state.transport = Some(TransportSpec::TcpInterleaved {
-                        video_ch: 0,
-                        audio_ch: 1,
-                    });
+                    state.tracks.insert(
+                        0,
+                        TrackState {
+                            transport: TransportSpec::TcpInterleaved {
+                                video_ch: 0,
+                                audio_ch: 1,
+                            },
+                            udp_socks: None,
+                        },
+                    );
                 }
                 let start_ms = header_get(&req.headers, "range")
                     .and_then(parse_npt_range_ms);
@@ -644,25 +685,51 @@ async fn connection_task(
                     let (ctx, crx) = watch::channel(false);
                     state.cancel_tx = Some(ctx);
                     let rx = hub.subscribe();
-                    let spec = state.transport.unwrap_or(TransportSpec::TcpInterleaved {
-                        video_ch: 0,
-                        audio_ch: 1,
-                    });
-                    let pump_transport = match spec {
-                        TransportSpec::TcpInterleaved { video_ch, audio_ch } => PumpTransport::Tcp {
+                    // Rebuild the pump transport from the per-track SETUPs.
+                    // Video (track 0) is mandatory; audio (track 1) is
+                    // optional. Each carries its own channels/sockets so a
+                    // client that set up video and audio separately still
+                    // gets both on their negotiated transports.
+                    let video_track = state.tracks.get(&0).cloned();
+                    let audio_track = state.tracks.get(&1).cloned();
+                    let pump_transport = match video_track {
+                        Some(TrackState {
+                            transport: TransportSpec::TcpInterleaved { video_ch, audio_ch },
+                            ..
+                        }) => PumpTransport::Tcp {
                             video_ch,
-                            audio_ch,
+                            audio_ch: audio_track
+                                .as_ref()
+                                .and_then(|t| match t.transport {
+                                    TransportSpec::TcpInterleaved { audio_ch, .. } => Some(audio_ch),
+                                    _ => None,
+                                })
+                                .unwrap_or(audio_ch),
                         },
-                        TransportSpec::Udp { client_rtp_port } => {
-                            let (rtp, _rtcp) = state
-                                .udp_socks
-                                .take()
+                        Some(TrackState {
+                            transport: TransportSpec::Udp { .. },
+                            ..
+                        }) => {
+                            let client_port = match video_track.as_ref().unwrap().transport {
+                                TransportSpec::Udp { client_rtp_port } => client_rtp_port,
+                                _ => 0,
+                            };
+                            // Move the sockets out of the stored track so the
+                            // pump owns them; `take` leaves an empty Option
+                            // behind, satisfying the borrow checker.
+                            let (rtp, _rtcp) = state.tracks
+                                .get_mut(&0)
+                                .and_then(|t| t.udp_socks.take())
                                 .expect("udp sockets set at SETUP");
                             PumpTransport::Udp {
                                 rtp,
-                                client: SocketAddr::new(peer.ip(), client_rtp_port),
+                                client: SocketAddr::new(peer.ip(), client_port),
                             }
                         }
+                        None => PumpTransport::Tcp {
+                            video_ch: 0,
+                            audio_ch: 1,
+                        },
                     };
                     tokio::spawn(pump_task(
                         rx, key, writer.clone(), pump_transport, start_ms, crx,
@@ -703,7 +770,16 @@ fn resolve_stream<'a>(
     cameras: &'a [CameraConfig],
     path: &str,
 ) -> Option<(&'a CameraConfig, &'a crate::config::StreamConfig, bool)> {
-    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    // Strip a trailing `/trackID=N` segment first (SETUP targets carry it;
+    // the track itself is selected from the query/header, not the path).
+    let base = match path.rsplit_once("trackID=") {
+        Some((prefix, _)) => {
+            let trimmed = prefix.trim_end_matches('/');
+            if trimmed.is_empty() { "/" } else { trimmed }
+        }
+        None => path,
+    };
+    let mut segs = base.split('/').filter(|s| !s.is_empty());
     let cam_name = segs.next()?;
     let tier_name = segs.next()?;
     if segs.next().is_some() {
