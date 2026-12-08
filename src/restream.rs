@@ -127,7 +127,7 @@ pub fn parse_request_head(buf: &[u8]) -> Option<RequestHead> {
             }
         })?;
     let text = std::str::from_utf8(&buf[..sep]).ok()?;
-    let mut lines = text.split(|c| matches!(c, '\r' | '\n')).filter(|l| !l.is_empty());
+    let mut lines = text.split(['\r', '\n']).filter(|l| !l.is_empty());
     let (method, target, version) = parse_request_line(lines.next()?)?;
     let mut headers = Vec::new();
     for line in lines {
@@ -229,21 +229,51 @@ pub fn parse_transport(header: &str) -> Option<TransportSpec> {
     }
 }
 
-/// Parse a `Range: npt=<start>-` header into a start time in milliseconds.
+/// Parse a `Range` header value into a start time in milliseconds, or `None`
+/// for live edge (`now-`, `smpte:*`, unparsable).
 ///
-/// `now-*`, `smpte:*`, and unparsable values → `None` (live edge).
+/// Accepts NPT (`npt=12.5-`) AND SMPTE-style (`smpte=00:01:30.000-`,
+/// `HH:MM:SS.mmm`): FFmpeg's RTSP client sends SMPTE for live edge, and
+/// treating an unparsable SMPTE as `now-` is fine too — but a numeric NPT
+/// range must be honoured, or the first-seen-PTS rebase anchors at the
+/// camera's multi-day uptime and the client sees a non-monotonic DTS
+/// (observed live: `Non-monotonic DTS; previous: 1024, current: -17406976`).
 pub fn parse_npt_range_ms(range: &str) -> Option<u64> {
     let value = range.trim();
-    let value = if value.len() >= 4 && value[..4].eq_ignore_ascii_case("npt=") {
-        &value[4..]
+    let (unit, rest) = if value.len() >= 4 && value[..4].eq_ignore_ascii_case("npt=") {
+        ("npt", &value[4..])
+    } else if value.len() >= 6 && value[..6].eq_ignore_ascii_case("smpte=") {
+        ("smpte", &value[6..])
     } else {
         return None;
     };
-    if value.to_ascii_lowercase().starts_with("now") || value.to_ascii_lowercase().starts_with("smpte")
+    if unit == "npt"
+        && (rest.to_ascii_lowercase().starts_with("now") || rest.to_ascii_lowercase().starts_with("smpte"))
     {
         return None;
     }
-    let secs = value.split('-').next()?.trim();
+    let secs = rest.split('-').next()?.trim();
+    if unit == "smpte" {
+        // HH:MM:SS(.mmm) — take the whole field; sub-second precision is
+        // irrelevant at segment granularity.
+        let parts: Vec<&str> = secs.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            return None;
+        }
+        let mut acc: f64 = 0.0;
+        for (i, p) in parts.iter().enumerate() {
+            let f: f64 = p.parse().ok()?;
+            if !f.is_finite() || f < 0.0 {
+                return None;
+            }
+            match i {
+                0 => acc += f * 3600.0,
+                1 => acc += f * 60.0,
+                _ => acc += f,
+            }
+        }
+        return Some((acc * 1000.0) as u64);
+    }
     let f: f64 = secs.parse().ok()?;
     if !f.is_finite() || f < 0.0 {
         return None;

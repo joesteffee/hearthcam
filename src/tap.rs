@@ -626,15 +626,18 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unnecessary_cast)]
+    // (the `as u8` casts below are deliberate: mirroring the production
+    // encoder layout bit-for-bit, which is what this test verifies)
     fn pts_33_bit_parse() {
         // Encode per ISO 13818-1 and parse back: 90000 * 1.5s = 135000 ticks.
         let pts: u64 = 135_000;
         // byte0: 0010 P32 P31 P30 1
         let b = [
             0x20 | (((pts >> 30) as u8 & 0x07) << 1) | 0x01,
-            ((pts >> 22) as u8 & 0xff),
+            ((pts >> 22) as u8),
             ((((pts >> 15) as u8 & 0x7f) << 1) | 0x01),
-            ((pts >> 7) as u8 & 0xff),
+            ((pts >> 7) as u8),
             (((pts as u8 & 0x7f) << 1) | 0x01),
         ];
         assert_eq!(parse_pts_33(&b), pts);
@@ -643,11 +646,14 @@ mod tests {
         let max: u64 = (1u64 << 33) - 1;
         let mb = [
             0x20 | (((max >> 30) as u8 & 0x07) << 1) | 0x01,
-            ((max >> 22) as u8 & 0xff),
+            ((max >> 22) as u8),
             ((((max >> 15) as u8 & 0x7f) << 1) | 0x01),
-            ((max >> 7) as u8 & 0xff),
+            ((max >> 7) as u8),
             (((max as u8 & 0x7f) << 1) | 0x01),
         ];
+        #[allow(clippy::unnecessary_cast)]
+        // (The casts above are deliberate: mirroring the production
+        // encoder layout bit-for-bit.)
         assert_eq!(parse_pts_33(&mb), max);
     }
 

@@ -53,12 +53,15 @@ fn ts_with_adaptation(pid: u16, payload: &[u8], pusi: bool, cc: u8) -> [u8; TS] 
 }
 
 /// Encode a 33-bit 90 kHz PTS into the 5 PES bytes (ISO 13818-1 layout).
+#[allow(clippy::unnecessary_cast)]
+// (the `as u8` casts are deliberate: they mirror the production encoder's
+// bit layout exactly, which is what this helper is verifying)
 fn pts_bytes(pts: u64) -> [u8; 5] {
     [
         0x20 | (((pts >> 30) as u8 & 0x07) << 1) | 0x01,
-        ((pts >> 22) as u8) & 0xff,
+        ((pts >> 22) as u8),
         ((((pts >> 15) as u8) & 0x7f) << 1) | 0x01,
-        ((pts >> 7) as u8) & 0xff,
+        ((pts >> 7) as u8),
         (((pts as u8) & 0x7f) << 1) | 0x01,
     ]
 }
@@ -588,6 +591,12 @@ fn rtsp_parse_npt_range() {
     assert_eq!(restream::parse_npt_range_ms("smpte:38:00:00.00-"), None);
     assert_eq!(restream::parse_npt_range_ms("clock=ABC"), None);
     assert_eq!(restream::parse_npt_range_ms(""), None);
+    // SMPTE-style Range (ffmpeg live edge uses smpte=; a numeric NPT range
+    // must be honoured so the first-PTS rebase anchors near the client's
+    // requested point, not the camera's multi-day uptime).
+    assert_eq!(restream::parse_npt_range_ms("smpte=00:00:01.000-"), Some(1_000));
+    assert_eq!(restream::parse_npt_range_ms("smpte=00:01:30.500-"), Some(90_500));
+    assert_eq!(restream::parse_npt_range_ms("smpte=01:02:03-"), Some(3_723_000));
 }
 
 #[test]
