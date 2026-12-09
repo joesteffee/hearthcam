@@ -156,8 +156,21 @@ async fn bring_up(
         .accessory_id()
         .map_err(|e| anyhow!("accessory id: {e}"))?;
 
+    // Compute the setup hash for the mDNS TXT record (sh= key).
+    // The Home app uses it to bind the scanned QR setup-id to this accessory;
+    // without it, iOS refuses the accessory even when the code is correct.
+    let setup_id = "HOME"; // HAP standard setup ID for bridges
+    let setup_hash = store
+        .setup_hash(setup_id)
+        .map_err(|e| anyhow!("setup hash: {e}"))?;
+
     let advertiser = build_advertiser(cfg, instance)?;
-    let record = HapServiceRecord::bridge(instance, port, &device_id);
+    let record = HapServiceRecord::bridge_with_setup_hash(
+        instance,
+        port,
+        &device_id,
+        setup_hash,
+    );
     let bridge = HapBridge::with_advertiser(record, advertiser.clone());
     let eid = EntityId::parse(entity).map_err(|e| anyhow!("entity id {entity}: {e}"))?;
     bridge
