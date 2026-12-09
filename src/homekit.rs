@@ -39,7 +39,8 @@ pub use hapcam::{
     AUDIO_CLOCK, DEFAULT_AUDIO_PT, DEFAULT_MAX_MTU, DEFAULT_VIDEO_PT, MAX_AU_NALS,
     MAX_CAMERAS_PER_ACCESSORY, SESSION_TIMEOUT, VIDEO_CLOCK, annexb_split, aac_au_to_rtp_payload,
     avcc_to_annexb, camera_service, camera_slug, encode_streaming_status, encode_supported_audio,
-    encode_supported_rtp, encode_supported_video, needs_transcode, next_free_ts, rtp_ts,
+    encode_supported_rtp, encode_supported_video, service_camera_map, HapCamSink,
+    microphone_service, needs_transcode, new_shared_sessions, next_free_ts, rtp_ts,
     select_cameras, select_encoder, transcode_args,
 };
 
@@ -174,22 +175,34 @@ async fn bring_up(
         setup_hash,
     );
     let mut bridge = HapBridge::with_advertiser(record, advertiser.clone());
+    // hearthcam: standalone IP-camera accessory — the accessory itself is
+    // aid 1 (AccessoryInformation + camera service in one aid), not a bridge
+    // with a child accessory. Home Assistant's HomeKit integration requires
+    // standalone (non-bridged) cameras.
+    bridge.set_standalone(true);
     let eid = EntityId::parse(entity).map_err(|e| anyhow!("entity id {entity}: {e}"))?;
     bridge
-        .add_camera_accessory(&eid, services)
+        .add_camera_accessory(&eid, services.clone())
         .map_err(|e| anyhow!("register camera accessory: {e}"))?;
 
     // Set c# from the exposed service set so a paired controller re-reads
     // /accessories when cameras are added or removed (hearthwise fix f294637).
     let c_number = bridge.configuration_number();
     bridge.service_record.configuration_number = c_number;
-    // Set category to 11 (IP Camera) so the Home app recognizes this as a camera accessory.
-    bridge.service_record.category = 11;
+    // Set category to 17 (IP Camera) so the Home app recognizes this as a
+    // camera accessory (11 is AlarmSystem; see Apple "Accessory Category
+    // Types" / HAP-NodeJS Categories).
+    bridge.service_record.category = 17;
     // Set model to "HOMECORE Camera" so the Home app doesn't show "Bridge".
     bridge.service_record.model = "HOMECORE Camera".into();
-    info!(c_number, "mDNS configuration number, category, and model set for IP Camera");
+    info!(c_number, "mDNS configuration number set, category 17 (IP Camera), model HOMECORE Camera");
 
-    let sink = Arc::new(hapcam::HapCamSink::new(bridge.clone(), sessions, cameras));
+    let sink = Arc::new(hapcam::HapCamSink::new(
+        bridge.clone(),
+        sessions,
+        &services,
+        &cameras,
+    ));
     let config = HapServerConfig {
         bind_addr: std::net::SocketAddr::from(([0, 0, 0, 0], port)),
         write_sink: Some(sink),
@@ -221,7 +234,13 @@ async fn run_single(
         );
         cameras.truncate(hapcam::MAX_CAMERAS_PER_ACCESSORY);
     }
-    let services: Vec<HapService> = cameras.iter().map(hapcam::camera_service).collect();
+    // Each camera gets its 0x110 service plus the 0x112 Microphone service
+    // (required Mute characteristic) for listen-in audio.
+    let mut services = Vec::new();
+    for cam in &cameras {
+        services.push(hapcam::camera_service(cam));
+        services.push(hapcam::microphone_service());
+    }
     let sessions = hapcam::new_shared_sessions();
     let handle = bring_up(
         "hearthcam",
@@ -270,7 +289,8 @@ async fn run_per_camera(
         let port = cfg.port
             .checked_add(i as u16)
             .ok_or_else(|| anyhow!("homekit port overflow at camera {i}"))?;
-        let services = vec![hapcam::camera_service(cam)];
+        // 0x110 camera service + 0x112 Microphone service (required Mute).
+        let services = vec![hapcam::camera_service(cam), hapcam::microphone_service()];
         let handle = bring_up(
             &instance,
             port,

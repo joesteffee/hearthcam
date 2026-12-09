@@ -101,9 +101,14 @@ impl SetupCode {
         &self.bytes
     }
 
-    /// The eight setup-code digits, which is what HAP clients feed into SRP
-    /// (the dashes are display formatting only). Pair-Setup M3 verifies against
-    /// this form, so the stored verifier MUST be computed from it.
+    /// The eight setup-code digits with the dashes stripped.
+    ///
+    /// NOT the SRP password. Apple's ADK hashes the 10-byte **dashed**
+    /// `setupCode.stringValue` (`"518-26-003"`) — see `as_bytes` — so the
+    /// stored verifier is computed from that form. This accessor exists only
+    /// for display/validation helpers. (Commit e254a72 switched the verifier
+    /// from this form to `as_bytes`; earlier docs here claimed the opposite and
+    /// were wrong.)
     pub fn digits(&self) -> [u8; 8] {
         let mut out = [0u8; 8];
         let mut i = 0;

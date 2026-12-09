@@ -184,6 +184,15 @@ pub fn camera_service(_camera: &CameraConfig) -> HapService {
 // parameter of `camera_service` exists so callers can log/label and so a
 // future per-service naming scheme has an obvious hook.
 
+/// HAP Microphone service (0x112) for one camera accessory: the required
+/// `Mute` characteristic. Listen-in audio (no two-way audio in Phase 1).
+pub fn microphone_service() -> HapService {
+    HapService {
+        kind: HapAccessoryType::Microphone,
+        characteristics: vec![(HapCharacteristic::Mute, HapCharacteristicValue::Bool(false))],
+    }
+}
+
 /// RFC 3640 MPEG4-GENERIC/AAC-hbr framing of one AAC access unit:
 /// 16-bit AU-headers-length in bits (0x0010 = one 2-byte AU header), then the
 /// AU header (13-bit size + 3-bit index 0), then the raw AU bytes. Max AU
@@ -346,6 +355,26 @@ pub fn new_shared_sessions() -> SharedSessions {
     Arc::new(Mutex::new(SessionState::default()))
 }
 
+/// Map each HAP service index to the camera name of the camera service at that
+/// index (empty string for non-camera services).
+///
+/// Needed because the service list interleaves the HAP `Microphone` (0x112)
+/// service between camera services; indexing `cameras` directly by
+/// `service_index` would route camera 2's SetupEndpoints write to camera 3.
+pub fn service_camera_map(services: &[HapService], cameras: &[CameraConfig]) -> Vec<String> {
+    let mut map = Vec::with_capacity(services.len());
+    let mut next = 0usize;
+    for service in services {
+        if service.kind == HapAccessoryType::Camera {
+            map.push(cameras.get(next).map(|c| c.name.clone()).unwrap_or_default());
+            next += 1;
+        } else {
+            map.push(String::new());
+        }
+    }
+    map
+}
+
 // ---------------------------------------------------------------------------
 // HAP write sink (SetupEndpoints 0x118 / SelectedRTPStreamConfiguration 0x117)
 // ---------------------------------------------------------------------------
@@ -356,14 +385,30 @@ pub fn new_shared_sessions() -> SharedSessions {
 pub struct HapCamSink {
     pub bridge: HapBridge,
     pub sessions: SharedSessions,
-    /// Camera configs in service-index order (for resolving SetupEndpoints
-    /// writes to the correct camera name).
-    pub cameras: Vec<CameraConfig>,
+    /// Camera for each camera-service index, in the order the services were
+    /// registered. Service lists interleave other services (the HAP
+    /// `Microphone` 0x112 sits between camera services in multi-camera mode),
+    /// so this is NOT a plain `Vec<CameraConfig>` indexed by `service_index`:
+    /// it maps "the Nth Camera-kind service" to its camera. Empty string means
+    /// the index had no camera (defensive).
+    pub camera_by_service: Vec<String>,
 }
 
 impl HapCamSink {
-    pub fn new(bridge: HapBridge, sessions: SharedSessions, cameras: Vec<CameraConfig>) -> Self {
-        Self { bridge, sessions, cameras }
+    /// Build the sink, deriving the service-index → camera map from the very
+    /// same `services` list handed to `add_camera_accessory`, so the mapping
+    /// cannot drift from the emitted service order.
+    pub fn new(
+        bridge: HapBridge,
+        sessions: SharedSessions,
+        services: &[HapService],
+        cameras: &[CameraConfig],
+    ) -> Self {
+        Self {
+            bridge,
+            sessions,
+            camera_by_service: service_camera_map(services, cameras),
+        }
     }
 
     fn decode_write(value: &serde_json::Value) -> Result<Vec<u8>, HapError> {
@@ -402,10 +447,20 @@ impl HapCamSink {
         // RtpSession binds its own send socket (0.0.0.0:0); the 0x118
         // response carries the resulting local IP:port so the controller can
         // reach us (NAT/container-bridge case).
-        let camera = self.cameras
+        let camera = self
+            .camera_by_service
             .get(w.service_index)
-            .map(|c| c.name.clone())
+            .cloned()
             .unwrap_or_default();
+        if camera.is_empty() {
+            // A SetupEndpoints write that arrives on a non-camera service
+            // index cannot be routed to a stream; answer with a live session
+            // that simply never matches a camera (frames are filtered away).
+            debug!(
+                service_index = w.service_index,
+                "SetupEndpoints on a non-camera service index"
+            );
+        }
         let session = RtpSession::new(
             req.session_id.clone(),
             camera,
@@ -561,6 +616,12 @@ impl CharacteristicWriteSink for HapCamSink {
         match w.characteristic {
             HapCharacteristic::SetupEndpoints => self.handle_setup_endpoints(w),
             HapCharacteristic::SelectedRTPStreamConfiguration => self.handle_selected_rtp(w),
+            // hearthcam: Mute (0x11A) on the Microphone service is accepted
+            // but a no-op in Phase 1 (listen-in audio only, no two-way audio).
+            HapCharacteristic::Mute => {
+                debug!(entity = %w.entity_id, "Mute write accepted (no-op in Phase 1)");
+                Ok(())
+            }
             other => Err(HapError::Protocol(format!(
                 "camera sink: characteristic {other:?} is not writable here"
             ))),

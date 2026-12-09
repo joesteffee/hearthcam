@@ -8,8 +8,9 @@
 use hearthcam::config::{CameraConfig, StreamConfig};
 use hearthcam::homekit::{
     AUDIO_CLOCK, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY, VIDEO_CLOCK, annexb_split,
-    aac_au_to_rtp_payload, avcc_to_annexb, camera_service, camera_slug, needs_transcode,
-    next_free_ts, rtp_ts, select_cameras, select_encoder, transcode_args,
+    aac_au_to_rtp_payload, avcc_to_annexb, camera_service, camera_slug, microphone_service,
+    needs_transcode, next_free_ts, rtp_ts, select_cameras, select_encoder, service_camera_map,
+    transcode_args,
 };
 use hearthcam::rtp;
 use homecore_hap::camera::{
@@ -241,6 +242,39 @@ fn camera_service_has_the_six_stream_management_characteristics() {
         values[5],
         HapCharacteristicValue::Raw(ref v) if v == &camera::encode_streaming_status(STREAMING_STATUS_AVAILABLE)
     ));
+}
+
+#[test]
+fn service_camera_map_skips_interleaved_microphone_services() {
+    // The Microphone service (0x112) sits between camera services, so a plain
+    // `cameras[service_index]` lookup would mis-route camera 2's
+    // SetupEndpoints write to camera 3. This pins the index -> camera map.
+    let cams = vec![cam("front", false), cam("porch", false), cam("garage", false)];
+    let mut services = Vec::new();
+    for cam in &cams {
+        services.push(camera_service(cam));
+        services.push(microphone_service());
+    }
+    let map = service_camera_map(&services, &cams);
+    assert_eq!(map.len(), 6);
+    assert_eq!(map[0], "front");
+    assert!(map[1].is_empty(), "microphone slot must not name a camera");
+    assert_eq!(map[2], "porch");
+    assert!(map[3].is_empty());
+    assert_eq!(map[4], "garage");
+    assert!(map[5].is_empty());
+}
+
+#[test]
+fn microphone_service_has_one_mute_characteristic() {
+    // hearthcam: the HAP Microphone service (0x112) requires exactly one
+    // characteristic — Mute (0x11A, bool).
+    let svc = microphone_service();
+    assert_eq!(svc.kind, HapAccessoryType::Microphone);
+    assert_eq!(svc.characteristics.len(), 1);
+    let (kind, value) = &svc.characteristics[0];
+    assert_eq!(*kind, HapCharacteristic::Mute);
+    assert_eq!(*value, HapCharacteristicValue::Bool(false));
 }
 
 #[test]

@@ -40,6 +40,10 @@ pub enum HapAccessoryType {
     /// the six camera stream characteristics. Added by the hearthcam fork;
     /// upstream homecore-hap 0.1.0-alpha.0 has no camera support.
     Camera,
+    /// hearthcam: HAP `Microphone` (0x112) — audio source for a camera
+    /// accessory; required by the IP-camera profile when the camera sends
+    /// audio. Added by the hearthcam fork.
+    Microphone,
 }
 
 impl HapAccessoryType {
@@ -58,6 +62,7 @@ impl HapAccessoryType {
         HapAccessoryType::SecuritySystem,
         // hearthcam: camera service added to the catalogue.
         HapAccessoryType::Camera,
+        HapAccessoryType::Microphone,
     ];
 }
 
@@ -107,6 +112,9 @@ pub enum HapCharacteristic {
     SetupEndpoints,
     /// `StreamingStatus` (0x120, tlv8, pr+ev).
     StreamingStatus,
+    /// hearthcam: `Mute` (0x11A, bool, pr+pw+ev) — required by the HAP
+    /// `Microphone` service (0x112) for listen-in audio.
+    Mute,
 }
 
 /// Typed value carried by a HAP characteristic update.
@@ -127,8 +135,8 @@ mod tests {
 
     #[test]
     fn all_accessory_types_defined() {
-        // hearthcam: 12 now (Camera added to the upstream 11).
-        assert_eq!(HapAccessoryType::ALL.len(), 12);
+        // hearthcam: 13 now (Camera + Microphone added to the upstream 11).
+        assert_eq!(HapAccessoryType::ALL.len(), 13);
         // Spot-check each variant is present.
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Lightbulb));
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Switch));
@@ -143,6 +151,7 @@ mod tests {
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::SecuritySystem));
         // hearthcam:
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Camera));
+        assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Microphone));
     }
 
     #[test]

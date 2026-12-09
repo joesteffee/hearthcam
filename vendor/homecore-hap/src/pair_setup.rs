@@ -395,11 +395,13 @@ mod tests {
         let server_public = m2.get(TLV_PUBLIC_KEY).unwrap();
         let client = ClientG3072::<Sha512>::new();
         let client_secret = [0x31; 48];
+        // hearthcam: the SRP password is the DASHED setup code, not the bare
+        // digits — Apple's ADK hashes the 10-byte dashed stringValue.
         let client_state = client
             .process_reply(
                 &client_secret,
                 SRP_USERNAME,
-                b"51826003",
+                b"518-26-003",
                 salt,
                 server_public,
             )

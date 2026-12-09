@@ -858,10 +858,17 @@ fn pairing_identifier(tlv: &Tlv8) -> Option<String> {
 
 fn accessories_json(bridge: &HapBridge) -> Value {
     let accessories = indexed_accessories(bridge);
-    let mut output = vec![json!({
-        "aid": 1,
-        "services": [accessory_information(1, "HOMECORE Camera")]
-    })];
+    // hearthcam: in standalone mode the accessory itself is aid 1 and each
+    // accessory emits its own AccessoryInformation (service iid 1), so the
+    // leading bare AccessoryInformation stub is not pushed at all.
+    let mut output = if bridge.standalone() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "aid": 1,
+            "services": [accessory_information(1, "HOMECORE Camera")]
+        })]
+    };
     for (aid, accessory) in accessories {
         // hearthcam: iterate the accessory's service list (legacy = one
         // service mirroring `mapping`; camera accessories = one service per
@@ -963,13 +970,34 @@ fn accessory_information_for_type(iid: u64, name: &str, kind: HapAccessoryType) 
     })
 }
 
+/// hearthcam: value of one AccessoryInformation characteristic by iid,
+/// matching the layout emitted by `accessory_information_for_type` (service
+/// iid 1, characteristics at iids 2..=6).
+fn accessory_information_value(iid: u64, name: &str, kind: HapAccessoryType) -> Option<Value> {
+    let model = match kind {
+        HapAccessoryType::Camera => "HOMECORE Camera",
+        _ => "HOMECORE HAP Bridge",
+    };
+    Some(match iid {
+        2 => json!(name),
+        3 => json!("HOMECORE"),
+        4 => json!(model),
+        5 => json!(name),
+        6 => json!(env!("CARGO_PKG_VERSION")),
+        _ => return None,
+    })
+}
+
 fn indexed_accessories(bridge: &HapBridge) -> Vec<(u64, ExposedAccessory)> {
     let mut accessories = bridge.running_accessories();
     accessories.sort_by(|left, right| left.entity_id.as_str().cmp(right.entity_id.as_str()));
+    // hearthcam: standalone camera accessories are aid 1 themselves; bridge
+    // mode keeps the legacy aid-2 base under the aid-1 bridge stub.
+    let base = if bridge.standalone() { 1 } else { 2 };
     accessories
         .into_iter()
         .enumerate()
-        .map(|(index, accessory)| (index as u64 + 2, accessory))
+        .map(|(index, accessory)| (index as u64 + base, accessory))
         .collect()
 }
 
@@ -989,13 +1017,29 @@ fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
         let Some((aid, iid)) = parse_aid_iid(id) else {
             return Response::plain(400, b"invalid aid.iid".to_vec());
         };
-        let value = accessories
-            .iter()
-            .find(|(candidate, _)| *candidate == aid)
-            .and_then(|(_, accessory)| {
+        // hearthcam: reads resolve in this order —
+        // 1. the bare aid-1 bridge stub in non-standalone mode is pure
+        //    AccessoryInformation (iid 2..=6);
+        // 2. a registered accessory's AccessoryInformation characteristics
+        //    (iids 2..=6 of its service 1);
+        // 3. the regular service-list characteristics.
+        let value = if aid == 1 && !bridge.standalone() {
+            accessory_information_value(iid, "HOMECORE Camera", HapAccessoryType::Camera)
+        } else if let Some((_, accessory)) =
+            accessories.iter().find(|(candidate, _)| *candidate == aid)
+        {
+            accessory_information_value(
+                iid,
+                accessory.entity_id.as_str(),
+                accessory.accessory_type,
+            )
+            .or_else(|| {
                 let (s, kind) = locate_characteristic(accessory, iid)?;
                 accessory_characteristic_value(accessory, s, kind)
-            });
+            })
+        } else {
+            None
+        };
         values.push(match value {
             Some(value) => json!({"aid": aid, "iid": iid, "value": value}),
             None => json!({"aid": aid, "iid": iid, "status": -70409}),
@@ -1054,9 +1098,22 @@ fn characteristics_write_response(
 
         let Some((_, accessory)) = accessories.iter().find(|(candidate, _)| *candidate == aid)
         else {
+            // hearthcam: the bare aid-1 bridge stub in non-standalone mode is
+            // pure AccessoryInformation — read-only, not "unknown iid".
+            if aid == 1 && !bridge.standalone() && (2..=6).contains(&iid) {
+                statuses.push(json!({"aid": aid, "iid": iid, "status": -70404}));
+                continue;
+            }
             statuses.push(json!({"aid": aid, "iid": iid, "status": -70409}));
             continue;
         };
+        // hearthcam: AccessoryInformation characteristics (iids 2..=6 of
+        // service 1) are read-only — refuse writes with -70404 instead of
+        // falling through to the service-list lookup's -70409.
+        if (2..=6).contains(&iid) {
+            statuses.push(json!({"aid": aid, "iid": iid, "status": -70404}));
+            continue;
+        }
         // hearthcam: locate through the service list (camera-aware).
         let Some((service_index, characteristic)) = locate_characteristic(accessory, iid) else {
             statuses.push(json!({"aid": aid, "iid": iid, "status": -70409}));
@@ -1235,6 +1292,8 @@ fn is_writable(kind: HapCharacteristic) -> bool {
             // hearthcam: camera stream setup writes land in the sink.
             | HapCharacteristic::SelectedRTPStreamConfiguration
             | HapCharacteristic::SetupEndpoints
+            // hearthcam: Microphone Mute (0x11A) is writable per HAP.
+            | HapCharacteristic::Mute
     )
 }
 
@@ -1277,6 +1336,8 @@ fn service_type(kind: HapAccessoryType) -> &'static str {
         HapAccessoryType::SecuritySystem => "7E",
         // hearthcam: CameraRTPStreamManagement (0x110).
         HapAccessoryType::Camera => "110",
+        // hearthcam: Microphone (0x112) — audio source for a camera accessory.
+        HapAccessoryType::Microphone => "112",
     }
 }
 
@@ -1303,6 +1364,8 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::SelectedRTPStreamConfiguration => "117",
         HapCharacteristic::SetupEndpoints => "118",
         HapCharacteristic::StreamingStatus => "120",
+        // hearthcam: Microphone (0x112) service characteristic.
+        HapCharacteristic::Mute => "11A",
     }
 }
 
@@ -1367,6 +1430,7 @@ async fn write_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::HapService;
     use crate::crypto::{hkdf_sha512, open_labeled, seal_labeled, SessionKeys};
     use crate::mdns::{HapServiceRecord, NullAdvertiser};
     use crate::pairing::SetupCode;
@@ -1952,5 +2016,114 @@ mod tests {
         .await;
         assert!(result.close_after_response);
         assert!(pairings.list().unwrap().is_empty());
+    }
+
+    /// hearthcam: a standalone camera accessory is aid 1 itself (no bridge
+    /// stub), carries AccessoryInformation + camera service + Microphone, and
+    /// its AccessoryInformation characteristics are readable.
+    #[test]
+    fn standalone_camera_accessory_is_aid_one_with_readable_accessory_information() {
+        let mut bridge = HapBridge::new(HapServiceRecord::bridge(
+            "HOMECORE Camera",
+            51830,
+            "AA:BB:CC:DD:EE:FF",
+        ));
+        bridge.set_standalone(true);
+        let camera_id = EntityId::parse("camera.front").unwrap();
+        bridge
+            .add_camera_accessory(
+                &camera_id,
+                vec![
+                    HapService {
+                        kind: HapAccessoryType::Camera,
+                        characteristics: vec![
+                            (
+                                HapCharacteristic::SupportedVideoStreamConfiguration,
+                                HapCharacteristicValue::Raw(vec![]),
+                            ),
+                            (
+                                HapCharacteristic::SupportedAudioStreamConfiguration,
+                                HapCharacteristicValue::Raw(vec![]),
+                            ),
+                            (
+                                HapCharacteristic::SupportedRTPConfiguration,
+                                HapCharacteristicValue::Raw(vec![]),
+                            ),
+                            (
+                                HapCharacteristic::SelectedRTPStreamConfiguration,
+                                HapCharacteristicValue::Raw(vec![]),
+                            ),
+                            (
+                                HapCharacteristic::SetupEndpoints,
+                                HapCharacteristicValue::Raw(vec![]),
+                            ),
+                            (
+                                HapCharacteristic::StreamingStatus,
+                                HapCharacteristicValue::Raw(vec![0]),
+                            ),
+                        ],
+                    },
+                    HapService {
+                        kind: HapAccessoryType::Microphone,
+                        characteristics: vec![(
+                            HapCharacteristic::Mute,
+                            HapCharacteristicValue::Bool(false),
+                        )],
+                    },
+                ],
+            )
+            .unwrap();
+
+        let body = accessories_json(&bridge);
+        let accessories = body["accessories"].as_array().unwrap();
+        // Exactly one accessory entry, aid 1 (no bridge stub).
+        assert_eq!(accessories.len(), 1);
+        assert_eq!(accessories[0]["aid"], json!(1));
+        let services = accessories[0]["services"].as_array().unwrap();
+        // Service 0: AccessoryInformation (3E) at iid 1, chars at 2..=6.
+        assert_eq!(services[0]["type"], json!("3E"));
+        assert_eq!(services[0]["iid"], json!(1));
+        let ai_chars = services[0]["characteristics"].as_array().unwrap();
+        assert_eq!(ai_chars.len(), 5);
+        let ai_iids: Vec<u64> = ai_chars
+            .iter()
+            .map(|c| c["iid"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ai_iids, vec![2, 3, 4, 5, 6]);
+        // Camera service (110) at iid 7 with its six characteristics at 8..=13.
+        let camera = services
+            .iter()
+            .find(|s| s["type"] == json!("110"))
+            .expect("camera service present");
+        assert_eq!(camera["iid"], json!(7));
+        let cam_chars = camera["characteristics"].as_array().unwrap();
+        assert_eq!(cam_chars.len(), 6);
+        let cam_iids: Vec<u64> = cam_chars
+            .iter()
+            .map(|c| c["iid"].as_u64().unwrap())
+            .collect();
+        assert_eq!(cam_iids, vec![8, 9, 10, 11, 12, 13]);
+        // Microphone service (112) with the Mute characteristic (11A).
+        let mic = services
+            .iter()
+            .find(|s| s["type"] == json!("112"))
+            .expect("microphone service present");
+        let mic_chars = mic["characteristics"].as_array().unwrap();
+        assert_eq!(mic_chars.len(), 1);
+        assert_eq!(mic_chars[0]["type"], json!("11A"));
+
+        // AccessoryInformation reads now resolve: iid 6 (Firmware Revision)
+        // returns a value, not -70409.
+        let response = characteristics_response("/characteristics?id=1.6", &bridge);
+        assert_eq!(response.status, 207);
+        let parsed: Value = serde_json::from_slice(&response.body).unwrap();
+        let entry = &parsed["characteristics"][0];
+        assert_eq!(entry["aid"], json!(1));
+        assert_eq!(entry["iid"], json!(6));
+        assert!(entry.get("status").is_none(), "must not carry a status");
+        assert!(
+            entry["value"].is_string(),
+            "firmware revision must read as a string"
+        );
     }
 }

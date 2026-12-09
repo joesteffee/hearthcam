@@ -64,6 +64,10 @@ pub struct HapBridge {
     advertiser: Arc<dyn MdnsAdvertiser>,
     events: broadcast::Sender<CharacteristicEvent>,
     pub service_record: HapServiceRecord,
+    /// hearthcam: standalone camera accessory — the accessory itself is aid 1
+    /// (AccessoryInformation + camera service in one aid), not a bridge with a
+    /// child accessory. Must be set before `start_server`.
+    standalone: bool,
 }
 
 impl HapBridge {
@@ -85,7 +89,20 @@ impl HapBridge {
             advertiser,
             events,
             service_record,
+            standalone: false,
         }
+    }
+
+    /// hearthcam: standalone camera accessory — the accessory itself is aid 1
+    /// (AccessoryInformation + camera service in one aid), not a bridge with a
+    /// child accessory. Must be set before `start_server`.
+    pub fn set_standalone(&mut self, standalone: bool) {
+        self.standalone = standalone;
+    }
+
+    /// hearthcam: whether this bridge is a standalone camera accessory.
+    pub fn standalone(&self) -> bool {
+        self.standalone
     }
 
     /// Register an entity as a HAP accessory.
