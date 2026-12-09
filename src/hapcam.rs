@@ -268,6 +268,8 @@ pub fn next_free_ts(ts: u32, clock: u32, fps: u8) -> u32 {
 pub struct RtpSession {
     /// Controller-provided session UUID (0x118 tag 1).
     pub id: String,
+    /// Which camera service (by name) this session belongs to.
+    pub camera: String,
     pub video_addr: SocketAddr,
     pub audio_addr: Option<SocketAddr>,
     /// SSRCs we advertise in the 0x118 response (our sender SSRCs).
@@ -292,6 +294,7 @@ pub struct RtpSession {
 impl RtpSession {
     fn new(
         id: String,
+        camera: String,
         video_addr: SocketAddr,
         audio_addr: Option<SocketAddr>,
         key: &[u8; 16],
@@ -308,6 +311,7 @@ impl RtpSession {
         let audio_srtp = audio_addr.map(|_| SrtpSession::new(suite, *key, salt));
         Ok(Self {
             id,
+            camera,
             video_addr,
             audio_addr,
             video_ssrc: rng.gen_range(1..=u32::MAX),
@@ -352,11 +356,14 @@ pub fn new_shared_sessions() -> SharedSessions {
 pub struct HapCamSink {
     pub bridge: HapBridge,
     pub sessions: SharedSessions,
+    /// Camera configs in service-index order (for resolving SetupEndpoints
+    /// writes to the correct camera name).
+    pub cameras: Vec<CameraConfig>,
 }
 
 impl HapCamSink {
-    pub fn new(bridge: HapBridge, sessions: SharedSessions) -> Self {
-        Self { bridge, sessions }
+    pub fn new(bridge: HapBridge, sessions: SharedSessions, cameras: Vec<CameraConfig>) -> Self {
+        Self { bridge, sessions, cameras }
     }
 
     fn decode_write(value: &serde_json::Value) -> Result<Vec<u8>, HapError> {
@@ -395,8 +402,13 @@ impl HapCamSink {
         // RtpSession binds its own send socket (0.0.0.0:0); the 0x118
         // response carries the resulting local IP:port so the controller can
         // reach us (NAT/container-bridge case).
+        let camera = self.cameras
+            .get(w.service_index)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
         let session = RtpSession::new(
             req.session_id.clone(),
+            camera,
             video_addr,
             audio_addr,
             &req.address.master_key,
@@ -568,15 +580,16 @@ pub fn needs_transcode(cameras: &[CameraConfig]) -> bool {
         .any(|c| c.streams.iter().any(|s| s.h265))
 }
 
-/// Send one video access unit (list of bare NALs) to every streaming session.
-/// Returns the number of RTP packets written (diagnostics). RTP timestamps
-/// are relative to each session's first frame PTS.
+/// Send one video access unit (list of bare NALs) to every streaming session
+/// for the given camera. Returns the number of RTP packets written (diagnostics).
+/// RTP timestamps are relative to each session's first frame PTS.
 pub fn send_video_au(
     sessions: &SharedSessions,
+    camera: &str,
     au: &[Vec<u8>],
     pts_ms: u64,
 ) -> anyhow::Result<usize> {
-    send_video_au_ts_impl(sessions, au, VideoTs::Pts(pts_ms))
+    send_video_au_ts_impl(sessions, camera, au, VideoTs::Pts(pts_ms))
 }
 
 /// Like [`send_video_au`] but with an explicit RTP timestamp — used by the
@@ -584,10 +597,11 @@ pub fn send_video_au(
 /// 30 fps clock; see `next_free_ts`).
 pub fn send_video_au_ts(
     sessions: &SharedSessions,
+    camera: &str,
     au: &[Vec<u8>],
     ts: u32,
 ) -> anyhow::Result<usize> {
-    send_video_au_ts_impl(sessions, au, VideoTs::Explicit(ts))
+    send_video_au_ts_impl(sessions, camera, au, VideoTs::Explicit(ts))
 }
 
 enum VideoTs {
@@ -597,6 +611,7 @@ enum VideoTs {
 
 fn send_video_au_ts_impl(
     sessions: &SharedSessions,
+    camera: &str,
     au: &[Vec<u8>],
     ts_mode: VideoTs,
 ) -> anyhow::Result<usize> {
@@ -606,6 +621,9 @@ fn send_video_au_ts_impl(
     let mut st = sessions.lock().expect("sessions mutex");
     let mut sent = 0;
     for sess in st.sessions.values_mut() {
+        if sess.camera != camera {
+            continue;
+        }
         if !sess.streaming {
             continue;
         }
@@ -642,9 +660,10 @@ fn send_video_au_ts_impl(
 }
 
 /// Send one AAC access unit (RFC 3640 framing) to every streaming session
-/// that has an audio endpoint.
+/// for the given camera that has an audio endpoint.
 pub fn send_audio_au(
     sessions: &SharedSessions,
+    camera: &str,
     au: &[u8],
     pts_ms: u64,
 ) -> anyhow::Result<usize> {
@@ -652,6 +671,9 @@ pub fn send_audio_au(
     let mut st = sessions.lock().expect("sessions mutex");
     let mut sent = 0;
     for sess in st.sessions.values_mut() {
+        if sess.camera != camera {
+            continue;
+        }
         let (Some(addr), Some(srtp)) = (sess.audio_addr, sess.audio_srtp.as_mut()) else {
             continue;
         };
@@ -774,15 +796,17 @@ pub struct Transcoder {
 
 impl Transcoder {
     /// Spawn ffmpeg with `transcode_args(select_encoder(engine))`. Completed
-    /// H.264 access units (Vec of bare NALs) are sent on `aux_tx` (the pump
-    /// keeps the receiving end and selects on it alongside the hub).
+    /// H.264 access units (Vec of bare NALs) are sent on `aux_tx`, tagged
+    /// with `camera` so the pump can route them to the right sessions.
     pub fn spawn(
         ffmpeg_bin: &str,
         engine: &str,
-        aux_tx: tokio::sync::mpsc::Sender<Vec<Vec<u8>>>,
+        camera: &str,
+        aux_tx: tokio::sync::mpsc::Sender<(String, Vec<Vec<u8>>)>,
     ) -> Result<Self> {
         let encoder = select_encoder(engine, ffmpeg_bin);
         let args = transcode_args(&encoder);
+        let cam = camera.to_string();
         let tx = aux_tx;
         let mut cmd = tokio::process::Command::new(ffmpeg_bin);
         cmd.args(&args)
@@ -821,7 +845,7 @@ impl Transcoder {
                     // the buffer already holds a VCL NAL. Paramsets (SPS/PPS,
                     // types 7/8) prepend to the current group, so SPS+PPS+IDR
                     // stay one AU.
-                    if is_vcl && au_has_vcl && tx.send(std::mem::take(&mut au)).await.is_err() {
+                    if is_vcl && au_has_vcl && tx.send((cam.clone(), std::mem::take(&mut au))).await.is_err() {
                         return; // pump gone
                     }
                     if is_vcl {
@@ -832,7 +856,7 @@ impl Transcoder {
             }
             // Emit whatever partial AU remains on EOF.
             if !au.is_empty() {
-                let _ = tx.send(au).await;
+                let _ = tx.send((cam.clone(), au)).await;
             }
         });
 

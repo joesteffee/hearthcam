@@ -43,6 +43,7 @@ pub use hapcam::{
     select_cameras, select_encoder, transcode_args,
 };
 
+use std::collections::{HashMap, HashSet};
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -134,6 +135,7 @@ async fn bring_up(
     pairings_path: PathBuf,
     entity: &str,
     services: Vec<HapService>,
+    cameras: Vec<CameraConfig>,
     cfg: &HomekitConfig,
     sessions: hapcam::SharedSessions,
 ) -> Result<HapServerHandle> {
@@ -177,7 +179,7 @@ async fn bring_up(
         .add_camera_accessory(&eid, services)
         .map_err(|e| anyhow!("register camera accessory: {e}"))?;
 
-    let sink = Arc::new(hapcam::HapCamSink::new(bridge.clone(), sessions));
+    let sink = Arc::new(hapcam::HapCamSink::new(bridge.clone(), sessions, cameras));
     let config = HapServerConfig {
         bind_addr: std::net::SocketAddr::from(([0, 0, 0, 0], port)),
         write_sink: Some(sink),
@@ -217,6 +219,7 @@ async fn run_single(
         data_dir.join("homekit").join("pairings.json"),
         "hearthcam.camera",
         services,
+        cameras.clone(),
         &cfg,
         sessions.clone(),
     )
@@ -264,6 +267,7 @@ async fn run_per_camera(
             data_dir.join("homekit").join(format!("pairings-{slug}.json")),
             &format!("hearthcam.{slug}"),
             services,
+            vec![cam.clone()],
             &cfg,
             sessions.clone(),
         )
@@ -294,9 +298,9 @@ async fn run_per_camera(
 ///
 /// Video AU grouping is by equal `pts_ms` (same convention as
 /// `src/restream.rs`): a PTS change flushes the accumulated NALs as one AU.
-/// H.265 sources route every NAL through the ffmpeg transcoder; its H.264
-/// output AUs arrive on `aux_rx` and are packetized with a free-running
-/// timestamp (no source PTS survives the pipe).
+/// H.265 sources route every NAL through a per-camera ffmpeg transcoder; its
+/// H.264 output AUs arrive on a shared tagged channel and are packetized
+/// with a free-running timestamp (no source PTS survives the pipe).
 async fn run_pump(
     hub: TapHub,
     sessions: hapcam::SharedSessions,
@@ -306,25 +310,48 @@ async fn run_pump(
     mut shutdown: ShutdownRx,
 ) {
     let mut rx = hub.subscribe();
-    let (aux_tx, mut aux_rx) = tokio::sync::mpsc::channel::<Vec<Vec<u8>>>(16);
-    let mut tc: Option<hapcam::Transcoder> = if hapcam::needs_transcode(&cameras) {
-        match hapcam::Transcoder::spawn(&ffmpeg_bin, &transcode.engine, aux_tx) {
-            Ok(t) => {
-                info!(encoder = %t.encoder, "H.265 source detected — transcoding to H.264");
-                Some(t)
-            }
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "transcoder spawn failed — H.265 video will not stream");
-                None
+
+    // Build the set of camera names we actually expose.
+    let exposed: HashSet<String> =
+        cameras.iter().map(|c| c.name.clone()).collect();
+
+    // H.265 cameras get their own transcoder (one ffmpeg process each).
+    let h265_cameras: Vec<String> = cameras
+        .iter()
+        .filter(|c| c.streams.iter().any(|s| s.h265))
+        .map(|c| c.name.clone())
+        .collect();
+    let needs_tc = !h265_cameras.is_empty();
+
+    // Per-camera transcoders: camera name → Transcoder.
+    let mut transcoders: HashMap<String, hapcam::Transcoder> = HashMap::new();
+    // Shared channel: all transcoders tag their output with the camera name.
+    let (aux_tx, mut aux_rx) =
+        tokio::sync::mpsc::channel::<(String, Vec<Vec<u8>>)>(64);
+
+    if needs_tc {
+        for cam_name in &h265_cameras {
+            match hapcam::Transcoder::spawn(&ffmpeg_bin, &transcode.engine, cam_name, aux_tx.clone()) {
+                Ok(t) => {
+                    info!(camera = %cam_name, encoder = %t.encoder, "H.265 transcoder spawned");
+                    transcoders.insert(cam_name.clone(), t);
+                }
+                Err(e) => {
+                    warn!(camera = %cam_name, error = %format!("{e:#}"), "transcoder spawn failed");
+                }
             }
         }
-    } else {
-        None
-    };
+    }
+    // Drop the pump's copy so aux_rx closes when all transcoders exit.
+    drop(aux_tx);
 
-    // Video AU accumulator (direct / non-transcoded path).
-    let mut video_au: Vec<Vec<u8>> = Vec::new();
-    let mut video_pts: Option<u64> = None;
+    // Per-camera AU accumulator (direct / non-transcoded path).
+    #[derive(Default)]
+    struct AuAccum {
+        nals: Vec<Vec<u8>>,
+        pts: Option<u64>,
+    }
+    let mut accumulators: HashMap<String, AuAccum> = HashMap::new();
     let mut free_ts: u32 = 0;
     let mut reap = tokio::time::interval(Duration::from_secs(30));
 
@@ -335,43 +362,52 @@ async fn run_pump(
                 for id in hapcam::reap_idle_sessions(&sessions) {
                     info!(session = %id, "reaped idle HomeKit RTP session (no traffic for {}s)", hapcam::SESSION_TIMEOUT.as_secs());
                 }
-                if let Some(t) = tc.as_mut() {
+                transcoders.retain(|name, t| {
                     if !t.alive() {
-                        warn!("ffmpeg transcoder exited — H.265 video stopped");
-                        tc = None;
+                        warn!(camera = %name, "ffmpeg transcoder exited — H.265 video stopped");
+                        false
+                    } else {
+                        true
                     }
-                }
+                });
             }
             frame = rx.recv() => {
                 match frame {
-                    Ok((_, TapFrame::Video { nal, pts_ms, .. })) => {
-                        // All cameras share one AU pipeline today (the
-                        // HomeKit spike is single-camera; per-camera
-                        // filtering is the documented next step).
-                        if let Some(t) = tc.as_mut() {
-                            t.feed(&nal).await;
-                        } else if video_pts != Some(pts_ms) {
-                            // PTS changed → the previous AU is complete.
-                            if let Some(pts) = video_pts {
-                                let _ = hapcam::send_video_au(&sessions, &video_au, pts);
+                    Ok((key, TapFrame::Video { nal, pts_ms, .. })) => {
+                        let cam = &key.camera;
+                        if !exposed.contains(cam) {
+                            continue;
+                        }
+                        if transcoders.contains_key(cam.as_str()) {
+                            if let Some(t) = transcoders.get_mut(cam.as_str()) {
+                                t.feed(&nal).await;
                             }
-                            video_au.clear();
-                            video_pts = Some(pts_ms);
-                            video_au.push(nal);
                         } else {
-                            video_au.push(nal);
-                            if video_au.len() >= MAX_AU_NALS {
-                                // Safety valve: never hold an unbounded AU.
-                                if let Some(pts) = video_pts {
-                                    let _ = hapcam::send_video_au(&sessions, &video_au, pts);
+                            let acc = accumulators.entry(cam.clone()).or_default();
+                            if acc.pts != Some(pts_ms) {
+                                if let Some(pts) = acc.pts.take() {
+                                    let nals = std::mem::take(&mut acc.nals);
+                                    let _ = hapcam::send_video_au(&sessions, cam, &nals, pts);
                                 }
-                                video_au.clear();
-                                video_pts = None;
+                                acc.pts = Some(pts_ms);
+                                acc.nals.push(nal);
+                            } else {
+                                acc.nals.push(nal);
+                                if acc.nals.len() >= MAX_AU_NALS {
+                                    if let Some(pts) = acc.pts.take() {
+                                        let nals = std::mem::take(&mut acc.nals);
+                                        let _ = hapcam::send_video_au(&sessions, cam, &nals, pts);
+                                    }
+                                }
                             }
                         }
                     }
-                    Ok((_, TapFrame::Audio { aac, pts_ms })) => {
-                        let _ = hapcam::send_audio_au(&sessions, &aac, pts_ms);
+                    Ok((key, TapFrame::Audio { aac, pts_ms })) => {
+                        let cam = &key.camera;
+                        if !exposed.contains(cam) {
+                            continue;
+                        }
+                        let _ = hapcam::send_audio_au(&sessions, cam, &aac, pts_ms);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         info!("tap hub closed — homekit pump stopping");
@@ -382,15 +418,14 @@ async fn run_pump(
                     }
                 }
             }
-            au = aux_rx.recv() => {
-                match au {
-                    Some(au) => {
+            aux = aux_rx.recv() => {
+                match aux {
+                    Some((cam_name, au)) => {
                         free_ts = hapcam::next_free_ts(free_ts, hapcam::VIDEO_CLOCK, TRANSCODE_FPS);
-                        let _ = hapcam::send_video_au_ts(&sessions, &au, free_ts);
+                        let _ = hapcam::send_video_au_ts(&sessions, &cam_name, &au, free_ts);
                     }
                     None => {
                         warn!("transcoder output channel closed — H.265 video stopped");
-                        tc = None;
                     }
                 }
             }
@@ -398,9 +433,11 @@ async fn run_pump(
     }
 
     // Final flush so a controller mid-stream gets the last AU.
-    if !video_au.is_empty() {
-        if let Some(pts) = video_pts {
-            let _ = hapcam::send_video_au(&sessions, &video_au, pts);
+    for (cam, acc) in &mut accumulators {
+        if !acc.nals.is_empty() {
+            if let Some(pts) = acc.pts {
+                let _ = hapcam::send_video_au(&sessions, cam, &acc.nals, pts);
+            }
         }
     }
 }
