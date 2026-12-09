@@ -898,7 +898,7 @@ fn accessories_json(bridge: &HapBridge) -> Value {
         }
         output.push(json!({
             "aid": aid,
-            "services": std::iter::once(accessory_information(1, accessory.entity_id.as_str()))
+            "services": std::iter::once(accessory_information_for_type(1, accessory.entity_id.as_str(), accessory.accessory_type))
                 .chain(services)
                 .collect::<Vec<_>>(),
         }));
@@ -939,6 +939,24 @@ fn accessory_information(iid: u64, name: &str) -> Value {
             {"iid": iid + 1, "type": "23", "perms": ["pr"], "format": "string", "value": name},
             {"iid": iid + 2, "type": "20", "perms": ["pr"], "format": "string", "value": "HOMECORE"},
             {"iid": iid + 3, "type": "21", "perms": ["pr"], "format": "string", "value": "HOMECORE HAP Bridge"},
+            {"iid": iid + 4, "type": "30", "perms": ["pr"], "format": "string", "value": name},
+            {"iid": iid + 5, "type": "52", "perms": ["pr"], "format": "string", "value": env!("CARGO_PKG_VERSION")}
+        ]
+    })
+}
+
+fn accessory_information_for_type(iid: u64, name: &str, kind: HapAccessoryType) -> Value {
+    let model = match kind {
+        HapAccessoryType::Camera => "HOMECORE Camera",
+        _ => "HOMECORE HAP Bridge",
+    };
+    json!({
+        "iid": iid,
+        "type": "3E",
+        "characteristics": [
+            {"iid": iid + 1, "type": "23", "perms": ["pr"], "format": "string", "value": name},
+            {"iid": iid + 2, "type": "20", "perms": ["pr"], "format": "string", "value": "HOMECORE"},
+            {"iid": iid + 3, "type": "21", "perms": ["pr"], "format": "string", "value": model},
             {"iid": iid + 4, "type": "30", "perms": ["pr"], "format": "string", "value": name},
             {"iid": iid + 5, "type": "52", "perms": ["pr"], "format": "string", "value": env!("CARGO_PKG_VERSION")}
         ]

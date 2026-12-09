@@ -185,7 +185,9 @@ async fn bring_up(
     bridge.service_record.configuration_number = c_number;
     // Set category to 11 (IP Camera) so the Home app recognizes this as a camera accessory.
     bridge.service_record.category = 11;
-    info!(c_number, "mDNS configuration number and category set for IP Camera");
+    // Set model to "HOMECORE Camera" so the Home app doesn't show "Bridge".
+    bridge.service_record.model = "HOMECORE Camera".into();
+    info!(c_number, "mDNS configuration number, category, and model set for IP Camera");
 
     let sink = Arc::new(hapcam::HapCamSink::new(bridge.clone(), sessions, cameras));
     let config = HapServerConfig {
