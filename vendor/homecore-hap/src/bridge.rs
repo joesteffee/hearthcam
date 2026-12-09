@@ -188,6 +188,62 @@ impl HapBridge {
         Ok(())
     }
 
+    /// hearthcam: configuration number (`c#`) for mDNS. Hashes the exposed
+    /// service set so a controller re-reads `/accessories` when cameras are
+    /// added or removed. Unlike hearthwise (which hashes `mapping.characteristics`),
+    /// hearthcam camera accessories carry a stub `mapping` and their real services
+    /// in `services[]`, so we hash the service kinds + characteristic kinds.
+    pub fn configuration_number(&self) -> u32 {
+        let mut pairs: Vec<(String, String)> = self
+            .running_accessories()
+            .into_iter()
+            .map(|accessory| {
+                // Camera accessories: hash the real service list.
+                // Legacy accessories: fall back to mapping.characteristics.
+                let chars: Vec<String> = if accessory.services.is_empty() {
+                    accessory
+                        .mapping
+                        .characteristics
+                        .iter()
+                        .map(|(kind, _)| format!("{kind:?}"))
+                        .collect()
+                } else {
+                    accessory
+                        .services
+                        .iter()
+                        .map(|svc| {
+                            let char_names: Vec<String> = svc
+                                .characteristics
+                                .iter()
+                                .map(|(kind, _)| format!("{kind:?}"))
+                                .collect();
+                            format!("{:?}({})", svc.kind, char_names.join(","))
+                        })
+                        .collect()
+                };
+                (accessory.entity_id.as_str().to_owned(), chars.join(","))
+            })
+            .collect();
+        pairs.sort();
+        let mut hash: u32 = 0x811c_9dc5;
+        for (entity, chars) in &pairs {
+            for byte in entity.as_bytes() {
+                hash ^= *byte as u32;
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+            for byte in chars.as_bytes() {
+                hash ^= *byte as u32;
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+        }
+        // c# must be >= 1 and != 0 (HAP spec: 0 means "unknown").
+        if hash == 0 {
+            1
+        } else {
+            hash
+        }
+    }
+
     /// hearthcam: update one stored characteristic inside a camera service
     /// and emit a targeted event (used by the camera stream sink to publish
     /// SetupEndpoints responses and StreamingStatus transitions).

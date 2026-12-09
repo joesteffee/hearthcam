@@ -173,11 +173,17 @@ async fn bring_up(
         &device_id,
         setup_hash,
     );
-    let bridge = HapBridge::with_advertiser(record, advertiser.clone());
+    let mut bridge = HapBridge::with_advertiser(record, advertiser.clone());
     let eid = EntityId::parse(entity).map_err(|e| anyhow!("entity id {entity}: {e}"))?;
     bridge
         .add_camera_accessory(&eid, services)
         .map_err(|e| anyhow!("register camera accessory: {e}"))?;
+
+    // Set c# from the exposed service set so a paired controller re-reads
+    // /accessories when cameras are added or removed (hearthwise fix f294637).
+    let c_number = bridge.configuration_number();
+    bridge.service_record.configuration_number = c_number;
+    info!(c_number, "mDNS configuration number set from service layout");
 
     let sink = Arc::new(hapcam::HapCamSink::new(bridge.clone(), sessions, cameras));
     let config = HapServerConfig {
