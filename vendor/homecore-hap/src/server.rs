@@ -860,7 +860,7 @@ fn accessories_json(bridge: &HapBridge) -> Value {
     let accessories = indexed_accessories(bridge);
     let mut output = vec![json!({
         "aid": 1,
-        "services": [accessory_information(1, "HOMECORE Bridge")]
+        "services": [accessory_information(1, "HOMECORE Camera")]
     })];
     for (aid, accessory) in accessories {
         // hearthcam: iterate the accessory's service list (legacy = one
@@ -938,7 +938,7 @@ fn accessory_information(iid: u64, name: &str) -> Value {
         "characteristics": [
             {"iid": iid + 1, "type": "23", "perms": ["pr"], "format": "string", "value": name},
             {"iid": iid + 2, "type": "20", "perms": ["pr"], "format": "string", "value": "HOMECORE"},
-            {"iid": iid + 3, "type": "21", "perms": ["pr"], "format": "string", "value": "HOMECORE HAP Bridge"},
+            {"iid": iid + 3, "type": "21", "perms": ["pr"], "format": "string", "value": "HOMECORE Camera"},
             {"iid": iid + 4, "type": "30", "perms": ["pr"], "format": "string", "value": name},
             {"iid": iid + 5, "type": "52", "perms": ["pr"], "format": "string", "value": env!("CARGO_PKG_VERSION")}
         ]
