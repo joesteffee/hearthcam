@@ -143,22 +143,30 @@ impl PairSetup {
         let result = (|| {
             let client_public = required_bounded(tlv, TLV_PUBLIC_KEY, 384, 384, "SRP public key")?;
             let client_proof = required_bounded(tlv, TLV_PROOF, 64, 64, "SRP proof")?;
-            let server = ServerG3072::<Sha512>::new_with_options(false);
-            let verifier_state = server
-                .process_reply(
+            // Apple's HAP client computes the M1 counter term as
+            // `H(N) XOR H(g)` with `g` in minimal big-endian form (a single
+            // 0x05 byte), not `H(N) XOR H(PAD(g))`. The `srp` crate calls that
+            // `g_no_pad`, and Apple is the only client that matters, so both
+            // conventions are attempted: Apple first, then the padded form
+            // used by the crate's own test vectors.
+            for g_no_pad in [true, false] {
+                let server = ServerG3072::<Sha512>::new_with_options(g_no_pad);
+                let Ok(verifier_state) = server.process_reply(
                     SRP_USERNAME,
                     &salt,
                     &server_secret,
                     &verifier,
                     client_public,
-                )
-                .map_err(|_| HapError::Protocol("invalid SRP public key".into()))?;
-            let session_key = verifier_state
-                .verify_client(client_proof)
-                .map_err(|_| HapError::Protocol("SRP proof rejected".into()))?
-                .to_vec();
-            let proof = verifier_state.proof().to_vec();
-            Ok::<_, HapError>((session_key, proof))
+                ) else {
+                    // The public keys are convention-independent, so a failure
+                    // here means the client sent a bad A — no point retrying.
+                    return Err(HapError::Protocol("invalid SRP public key".into()));
+                };
+                if let Ok(session_key) = verifier_state.verify_client(client_proof) {
+                    return Ok::<_, HapError>((session_key.to_vec(), verifier_state.proof().to_vec()));
+                }
+            }
+            Err(HapError::Protocol("SRP proof rejected".into()))
         })();
         match result {
             Ok((session_key, proof)) => {
