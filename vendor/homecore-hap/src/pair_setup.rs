@@ -18,7 +18,11 @@ use crate::protocol::{
 };
 
 const SRP_USERNAME: &[u8] = b"Pair-Setup";
-const PAIR_SETUP_METHOD: u8 = 0;
+/// `kHAPPairingMethod_PairSetup`. Apple's ADK also accepts
+/// `kHAPPairingMethod_PairSetupWithAuth` (0x01) on the same code path when no
+/// MFi coprocessor is present, and HAP-NodeJS ignores the method entirely, so
+/// both are accepted here; the auth variant just runs a plain SRP setup.
+const PAIR_SETUP_METHODS: [u8; 2] = [0x00, 0x01];
 
 enum Phase {
     Idle,
@@ -72,21 +76,28 @@ impl PairSetup {
         if !matches!(self.phase, Phase::Idle) {
             return Err(HapError::Protocol("Pair-Setup M1 was replayed".into()));
         }
-        if tlv.byte(TLV_METHOD) != Some(PAIR_SETUP_METHOD) {
+        let method = tlv.byte(TLV_METHOD).unwrap_or(0xff);
+        if !PAIR_SETUP_METHODS.contains(&method) {
             return Ok(response(
                 error_response(2, TLV_ERROR_UNAVAILABLE),
                 false,
                 true,
             ));
         }
-        if tlv.get(TLV_FLAGS).is_some() {
-            // Transient/split setup changes the session-key lifecycle and is
-            // deliberately rejected instead of being partially implemented.
-            return Ok(response(
-                error_response(2, TLV_ERROR_UNAVAILABLE),
-                false,
-                true,
-            ));
+        // kTLVType_Flags is legal in M1 and iOS may send it (ADK validates only
+        // its length and ignores unrecognized bits; HAP-NodeJS ignores it
+        // outright). Rejecting it made every iOS attempt fail with
+        // "unable to add accessory / invalid code", so accept and ignore it —
+        // transient/split setups are simply treated as an ordinary session.
+        if let Some(flags) = tlv.get(TLV_FLAGS) {
+            if flags.len() > 4 {
+                return Ok(response(
+                    error_response(2, TLV_ERROR_UNAVAILABLE),
+                    false,
+                    true,
+                ));
+            }
+            tracing::debug!(len = flags.len(), "Pair-Setup M1 flags ignored");
         }
         if self.store.is_paired()? {
             return Ok(response(
@@ -334,6 +345,7 @@ fn required_bounded<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::TLV_ERROR;
     use ed25519_dalek::SigningKey;
     use srp::ClientG3072;
 
@@ -383,6 +395,57 @@ mod tests {
             client_state.verify_server(server_state.proof()).unwrap(),
             expected_key
         );
+    }
+
+    #[test]
+    fn m1_accepts_pairing_flags_and_both_setup_methods() {
+        // Apple ADK accepts kTLVType_Flags in M1 and ignores unrecognized bits
+        // (HAP/HAPPairingPairSetup.c:106-124); HAP-NodeJS ignores it entirely.
+        // hearthcam used to answer UNAVAILABLE, which iOS reports as
+        // "unable to add accessory / invalid code" before any SRP exchange.
+        // The Pair-Setup slot is global per store, so each attempt needs a
+        // fresh store — otherwise the second call legitimately answers BUSY.
+        let (_directory, plain_store) = setup();
+        let (_directory2, flags_store) = setup();
+
+        // No flags, method 0 (plain Pair Setup).
+        let mut server = PairSetup::new(plain_store);
+        let m1 = encode_items([(TLV_STATE, [1].as_slice()), (TLV_METHOD, [0].as_slice())]);
+        let m2 = Tlv8::parse(&server.handle(&m1).unwrap().body).unwrap();
+        assert_eq!(m2.byte(TLV_STATE), Some(2));
+        assert!(m2.get(TLV_SALT).is_some());
+
+        // method 1 (Pair Setup with Auth) plus a 4-byte flags TLV.
+        let mut server = PairSetup::new(flags_store);
+        let m1 = encode_items([
+            (TLV_STATE, [1].as_slice()),
+            (TLV_METHOD, [1].as_slice()),
+            (TLV_FLAGS, [0x10, 0x00, 0x00, 0x00].as_slice()),
+        ]);
+        let m2 = Tlv8::parse(&server.handle(&m1).unwrap().body).unwrap();
+        assert_eq!(m2.byte(TLV_STATE), Some(2));
+        assert!(m2.get(TLV_SALT).is_some());
+        assert_ne!(m2.byte(TLV_ERROR), Some(TLV_ERROR_UNAVAILABLE));
+    }
+
+    #[test]
+    fn m1_rejects_unknown_method_and_oversized_flags() {
+        let (_directory, method_store) = setup();
+        let (_directory2, flags_store) = setup();
+
+        let mut server = PairSetup::new(method_store);
+        let m1 = encode_items([(TLV_STATE, [1].as_slice()), (TLV_METHOD, [0x05].as_slice())]);
+        let m2 = Tlv8::parse(&server.handle(&m1).unwrap().body).unwrap();
+        assert_eq!(m2.byte(TLV_ERROR), Some(TLV_ERROR_UNAVAILABLE));
+
+        let mut server = PairSetup::new(flags_store);
+        let m1 = encode_items([
+            (TLV_STATE, [1].as_slice()),
+            (TLV_METHOD, [0].as_slice()),
+            (TLV_FLAGS, [1, 2, 3, 4, 5].as_slice()),
+        ]);
+        let m2 = Tlv8::parse(&server.handle(&m1).unwrap().body).unwrap();
+        assert_eq!(m2.byte(TLV_ERROR), Some(TLV_ERROR_UNAVAILABLE));
     }
 
     #[test]
