@@ -183,7 +183,9 @@ async fn bring_up(
     // /accessories when cameras are added or removed (hearthwise fix f294637).
     let c_number = bridge.configuration_number();
     bridge.service_record.configuration_number = c_number;
-    info!(c_number, "mDNS configuration number set from service layout");
+    // Set category to 11 (IP Camera) so the Home app recognizes this as a camera accessory.
+    bridge.service_record.category = 11;
+    info!(c_number, "mDNS configuration number and category set for IP Camera");
 
     let sink = Arc::new(hapcam::HapCamSink::new(bridge.clone(), sessions, cameras));
     let config = HapServerConfig {
