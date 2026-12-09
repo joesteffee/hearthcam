@@ -472,7 +472,7 @@ fn new_state(setup_code: &SetupCode, device_id: Option<String>) -> Result<StoreS
         None => generate_device_id()?,
     };
     let verifier =
-        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &setup_code.digits(), &salt);
+        ClientG3072::<Sha512>::new().compute_verifier(SRP_USERNAME, &setup_code.as_bytes(), &salt);
     let state = StoreState {
         accessory: StoredAccessory {
             device_id,
@@ -727,12 +727,14 @@ mod tests {
         );
     }
 
-    /// HAP clients feed the eight setup-code digits into SRP; the dashed
-    /// display form is never the password. If the stored verifier is derived
-    /// from the dashed string, every real controller gets
-    /// TLV_ERROR_AUTHENTICATION on M3 (iOS: "The setup code is incorrect").
+    /// HAP clients feed the full 10-byte dashed setup code (e.g. "735-28-196")
+    /// into SRP. Apple's ADK hashes `setupCode.stringValue` with `sizeof - 1`,
+    /// and `HAPAccessorySetupIsValidSetupCode` rejects anything without dashes
+    /// at index 3 and 6. If the stored verifier is derived from the bare digits,
+    /// every real controller gets TLV_ERROR_AUTHENTICATION on M3
+    /// (iOS: "The setup code is incorrect").
     #[test]
-    fn srp_verifier_matches_hap_client_digits_not_dashed_display_form() {
+    fn srp_verifier_matches_hap_client_dashed_form_not_digits() {
         use srp::ClientG3072;
         let code = SetupCode::parse("735-28-196").unwrap();
         assert_eq!(&code.digits(), b"73528196");
@@ -741,7 +743,7 @@ mod tests {
         let from_digits = client.compute_verifier(SRP_USERNAME, &code.digits(), &salt);
         let from_dashed = client.compute_verifier(SRP_USERNAME, code.as_bytes(), &salt);
         assert_ne!(from_digits, from_dashed);
-        // new_state must use the digit form, exactly like a real controller does
+        // new_state must use the dashed form, exactly like a real controller does
         let directory = tempfile::tempdir().unwrap();
         let store = PairingStore::create(
             directory.path().join("pairings.json"),
@@ -750,7 +752,7 @@ mod tests {
         )
         .unwrap();
         let (stored_salt, stored_verifier) = store.setup_record().unwrap();
-        let expected = client.compute_verifier(SRP_USERNAME, b"73528196", &stored_salt);
+        let expected = client.compute_verifier(SRP_USERNAME, b"735-28-196", &stored_salt);
         assert_eq!(stored_verifier, expected);
     }
 
