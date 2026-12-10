@@ -828,10 +828,11 @@ impl CharacteristicWriteSink for HapCamSink {
         match w.characteristic {
             HapCharacteristic::SetupEndpoints => self.handle_setup_endpoints(w),
             HapCharacteristic::SelectedRTPStreamConfiguration => self.handle_selected_rtp(w),
-            // hearthcam: Mute (0x11A) on the Microphone service is accepted
-            // but a no-op in Phase 1 (listen-in audio only, no two-way audio).
-            HapCharacteristic::Mute => {
-                debug!(entity = %w.entity_id, "Mute write accepted (no-op in Phase 1)");
+            // hearthcam: Mute (0x11A) and Volume (0x119) on the Microphone
+            // service are accepted but no-ops in Phase 1 (listen-in audio
+            // only, no two-way audio).
+            HapCharacteristic::Mute | HapCharacteristic::Volume => {
+                debug!(entity = %w.entity_id, value = %w.value, "microphone write accepted (no-op in Phase 1)");
                 Ok(())
             }
             // hearthcam: camera `Active` (0xB0) — the Home app may toggle it;
