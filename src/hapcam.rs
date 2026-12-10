@@ -987,9 +987,12 @@ fn send_video_au_ts_impl(
         // happens to re-emit parameter sets (which can take a minute).
         let with_params: Vec<Vec<u8>>;
         let au = if sess.need_params {
-            sess.need_params = false;
             match params.get(&sess.camera) {
                 Some((sps, pps)) if !sps.is_empty() && !pps.is_empty() => {
+                    // Only consume the flag once the sets were actually sent: a
+                    // session can start before the camera (or encoder) has
+                    // produced any, and it would then never be primed.
+                    sess.need_params = false;
                     let mut v = Vec::with_capacity(au.len() + 2);
                     v.push(sps.clone());
                     v.push(pps.clone());

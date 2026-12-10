@@ -628,8 +628,15 @@ async fn run_pump(
                         }
                         *seen.entry((cam.clone(), key.tier.clone())).or_default() += 1;
                         // Cache parameter sets so a session that starts
-                        // mid-GOP can be primed immediately.
-                        if crate::rtp::is_sps(&nal) || crate::rtp::is_pps(&nal) {
+                        // mid-GOP can be primed immediately. Only for the
+                        // stream-copy path: an H.265 tap's NAL header is
+                        // (type << 1), so HEVC types alias onto the H.264
+                        // SPS/PPS numbers and would be injected verbatim into
+                        // an H.264 session. Transcoded cameras are primed from
+                        // the encoder's own output instead (see the aux arm).
+                        if !transcoders.contains_key(cam.as_str())
+                            && (crate::rtp::is_sps(&nal) || crate::rtp::is_pps(&nal))
+                        {
                             let mut st = sessions.lock().expect("sessions mutex");
                             let entry = st
                                 .params_cache
@@ -687,6 +694,24 @@ async fn run_pump(
             aux = aux_rx.recv() => {
                 match aux {
                     Some((cam_name, au)) => {
+                        // x264 emits SPS/PPS ahead of every IDR; cache them so a
+                        // new session can be primed from real H.264 parameter sets.
+                        {
+                            let mut st = sessions.lock().expect("sessions mutex");
+                            for nal in &au {
+                                if crate::rtp::is_sps(nal) || crate::rtp::is_pps(nal) {
+                                    let entry = st
+                                        .params_cache
+                                        .entry(cam_name.clone())
+                                        .or_insert_with(|| (Vec::new(), Vec::new()));
+                                    if crate::rtp::is_sps(nal) {
+                                        entry.0 = nal.clone();
+                                    } else {
+                                        entry.1 = nal.clone();
+                                    }
+                                }
+                            }
+                        }
                         free_ts = hapcam::next_free_ts(free_ts, hapcam::VIDEO_CLOCK, TRANSCODE_FPS);
                         let _ = hapcam::send_video_au_ts(&sessions, &cam_name, &au, free_ts);
                     }

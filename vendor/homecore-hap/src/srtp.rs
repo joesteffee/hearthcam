@@ -556,6 +556,17 @@ impl SrtpSession {
         self.suite
     }
 
+    /// Seed the rollover counter.
+    ///
+    /// A receiver that joins mid-stream sees an arbitrary 16-bit sequence
+    /// number and cannot know how many times it has already wrapped; the real
+    /// controller infers ROC from the SRTP context it has been keeping. Tests
+    /// that decrypt a capture starting mid-stream need to set it explicitly.
+    pub fn set_rollover_counter(&mut self, roc: u32) {
+        self.roc = roc;
+        self.seq_initialized = false;
+    }
+
     /// Current full 48-bit sequence number (ROC << 16 | seq).
     pub fn index(&self) -> u64 {
         ((self.roc as u64) << 16) | self.seq_largest as u64
