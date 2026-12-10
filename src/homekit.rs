@@ -153,7 +153,15 @@ async fn bring_up(
             "HomeKit setup code — record it now (not recoverable afterwards)"
         );
     } else {
-        info!(instance, paired = true, "HomeKit accessory already provisioned");
+        // A missing setup code only means the store already exists — it says
+        // nothing about whether a controller has paired. Log the real state so
+        // "why is pairing refused" debugging does not start from a lie.
+        let paired = store.is_paired().unwrap_or(false);
+        info!(
+            instance,
+            paired,
+            "HomeKit accessory already provisioned (setup code no longer shown)"
+        );
     }
     let device_id = store
         .accessory_id()
