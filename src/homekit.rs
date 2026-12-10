@@ -558,6 +558,10 @@ async fn run_pump(
         .map(|c| c.name.clone())
         .collect();
     let needs_tc = !h265_cameras.is_empty();
+    // With no transcoders the aux channel has no senders, so `recv()` returns
+    // None immediately and forever: guarding the branch keeps that from
+    // spinning the pump (and spamming a warning) on every loop iteration.
+    let mut aux_closed = !needs_tc;
 
     // Per-camera transcoders: camera name → Transcoder.
     let mut transcoders: HashMap<String, hapcam::Transcoder> = HashMap::new();
@@ -704,7 +708,7 @@ async fn run_pump(
                     }
                 }
             }
-            aux = aux_rx.recv() => {
+            aux = aux_rx.recv(), if !aux_closed => {
                 match aux {
                     Some((cam_name, au)) => {
                         // x264 emits SPS/PPS ahead of every IDR; cache them so a
@@ -729,7 +733,10 @@ async fn run_pump(
                         let _ = hapcam::send_video_au_ts(&sessions, &cam_name, &au, free_ts);
                     }
                     None => {
-                        warn!("transcoder output channel closed — H.265 video stopped");
+                        aux_closed = true;
+                        if needs_tc {
+                            warn!("transcoder output channel closed — H.265 video stopped");
+                        }
                     }
                 }
             }
