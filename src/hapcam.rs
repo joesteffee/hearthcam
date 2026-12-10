@@ -348,6 +348,10 @@ pub struct RtpSession {
     /// Set when the session starts/resumes so the next video AU is prefixed
     /// with the camera's cached SPS/PPS (a decoder cannot start without them).
     pub need_params: bool,
+    /// Set when the session starts/resumes: skip everything until the first
+    /// IDR. A decoder that begins on a P-frame cannot produce a picture, and
+    /// the Home app shows a black tile until the GOP happens to restart.
+    pub need_keyframe: bool,
 }
 
 impl RtpSession {
@@ -388,6 +392,7 @@ impl RtpSession {
             last_send: Instant::now(),
             socket: UdpSocket::bind("0.0.0.0:0").context("bind RTP send socket")?,
             need_params: true,
+            need_keyframe: true,
         })
     }
 }
@@ -650,6 +655,7 @@ impl HapCamSink {
                                 }
                                 sess.streaming = true;
                                 sess.need_params = true;
+                                sess.need_keyframe = true;
                                 sess.last_send = Instant::now();
                                 debug!(session = %session_id, pt = sess.video_pt, apt = sess.audio_pt, mtu = sess.max_mtu, "streaming started");
                             }
@@ -660,6 +666,7 @@ impl HapCamSink {
                             SESSION_COMMAND_RESUME => {
                                 sess.streaming = true;
                                 sess.need_params = true;
+                                sess.need_keyframe = true;
                                 sess.last_send = Instant::now();
                                 debug!(session = %session_id, "stream resumed");
                             }
@@ -975,6 +982,15 @@ fn send_video_au_ts_impl(
         if !sess.streaming {
             continue;
         }
+        // Never start a session mid-GOP: the decoder needs an IDR to produce a
+        // picture, and sending P-frames ahead of it only burns bandwidth.
+        if sess.need_keyframe {
+            if !au.iter().any(|n| rtp::is_idr(n)) {
+                continue;
+            }
+            sess.need_keyframe = false;
+            sess.need_params = true;
+        }
         let ts = match ts_mode {
             VideoTs::Pts(pts_ms) => {
                 let base = *sess.video_base.get_or_insert(pts_ms);
@@ -1153,7 +1169,16 @@ fn encoder_works(encoder: &str, ffmpeg_bin: &str) -> bool {
 /// ffmpeg args for the transcode subprocess: raw HEVC Annex-B in, H.264 out.
 /// `zerolatency` tuning keeps glass-to-glass low for libx264; NVENC gets its
 /// low-latency preset. Audio is never transcoded (AAC AU passthrough).
+///
+/// The camera's HEVC is typically 4-5 MP (driveway is 4608x1728) while the
+/// HomeKit tile negotiates 1920x1080; scaling here keeps the RTP stream inside
+/// the advertised configuration instead of sending 4608x1728 to a decoder that
+/// was told to expect 1080p. The GOP is fixed at ~1 s so a controller that
+/// joins mid-stream gets an IDR quickly — libx264's default keyint of 250
+/// frames leaves a joining client without a decodable picture for ~8 s.
 pub fn transcode_args(encoder: &str) -> Vec<String> {
+    const GOP: &str = "30";
+    const SCALE: &str = "scale=1920:1080:force_original_aspect_ratio=decrease";
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -1165,20 +1190,32 @@ pub fn transcode_args(encoder: &str) -> Vec<String> {
     ];
     match encoder {
         "h264_nvenc" => args.extend([
+            "-vf".to_string(),
+            SCALE.to_string(),
             "-c:v".to_string(),
             "h264_nvenc".to_string(),
             "-preset".to_string(),
             "p1".to_string(),
             "-tune".to_string(),
             "ll".to_string(),
+            "-g".to_string(),
+            GOP.to_string(),
+            "-no-scenecut".to_string(),
+            "1".to_string(),
         ]),
         _ => args.extend([
+            "-vf".to_string(),
+            SCALE.to_string(),
             "-c:v".to_string(),
             "libx264".to_string(),
             "-preset".to_string(),
             "veryfast".to_string(),
             "-tune".to_string(),
             "zerolatency".to_string(),
+            "-g".to_string(),
+            GOP.to_string(),
+            "-sc_threshold".to_string(),
+            "0".to_string(),
         ]),
     }
     args.extend(["-f".to_string(), "h264".to_string(), "pipe:1".to_string()]);
