@@ -134,6 +134,23 @@ pub fn encode_supported_rtp() -> Vec<u8> {
 }
 
 /// Encoded 0x120 StreamingStatus (single byte).
+/// `0x117 SelectedRTPStreamConfiguration` placeholder: SESSION_CONTROL with
+/// `COMMAND = SUSPEND_SESSION`, matching HAP-NodeJS
+/// `resetSelectedStreamConfiguration()`.
+pub fn encode_selected_suspend() -> Vec<u8> {
+    let control = homecore_hap::protocol::encode_items([(
+        2u8,
+        [SESSION_COMMAND_SUSPEND].as_slice(),
+    )]);
+    homecore_hap::protocol::encode_items([(1u8, control.as_slice())])
+}
+
+/// `0x118 SetupEndpoints` placeholder: STATUS = ERROR (0x02), matching
+/// HAP-NodeJS `resetSetupEndpointsResponse()`.
+pub fn encode_setup_endpoints_error() -> Vec<u8> {
+    homecore_hap::protocol::encode_items([(2u8, [2u8].as_slice())])
+}
+
 pub fn encode_streaming_status(status: u8) -> Vec<u8> {
     camera::encode_streaming_status(status)
 }
@@ -159,12 +176,17 @@ pub fn camera_service(_camera: &CameraConfig) -> HapService {
             ),
             (
                 HapCharacteristic::SelectedRTPStreamConfiguration,
-                // Empty TLV8 until the controller writes a session.
-                HapCharacteristicValue::Raw(vec![]),
+                // HAP-NodeJS seeds 0x117 with SESSION_CONTROL/SUSPEND_SESSION
+                // (`resetSelectedStreamConfiguration`), never an empty blob.
+                HapCharacteristicValue::Raw(encode_selected_suspend()),
             ),
             (
                 HapCharacteristic::SetupEndpoints,
-                HapCharacteristicValue::Raw(vec![]),
+                // HAP-NodeJS seeds 0x118 with STATUS=ERROR
+                // (`resetSetupEndpointsResponse`). Reading it back is how the
+                // controller tells "no session yet" from "session live"; an
+                // empty blob is unparseable TLV and stalls stream setup.
+                HapCharacteristicValue::Raw(encode_setup_endpoints_error()),
             ),
             (
                 HapCharacteristic::StreamingStatus,

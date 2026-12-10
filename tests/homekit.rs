@@ -8,9 +8,9 @@
 use hearthcam::config::{CameraConfig, StreamConfig};
 use hearthcam::homekit::{
     aac_au_to_rtp_payload, annexb_split, avcc_to_annexb, camera_service, camera_slug,
-    microphone_service, needs_transcode, next_free_ts, rtp_ts, select_cameras, select_encoder,
-    service_camera_map, transcode_args, AUDIO_CLOCK, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY,
-    VIDEO_CLOCK,
+    encode_selected_suspend, encode_setup_endpoints_error, microphone_service, needs_transcode,
+    next_free_ts, rtp_ts, select_cameras, select_encoder, service_camera_map, transcode_args,
+    AUDIO_CLOCK, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY, VIDEO_CLOCK,
 };
 use hearthcam::rtp;
 use homecore_hap::camera::{
@@ -217,7 +217,7 @@ fn needs_transcode_flag_matches_h265_streams() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn camera_service_has_the_six_stream_management_characteristics_and_active() {
+fn camera_service_exposes_the_seven_stream_management_characteristics() {
     let svc = camera_service(&cam("front", false));
     assert_eq!(svc.kind, HapAccessoryType::Camera);
     let kinds: Vec<HapCharacteristic> = svc.characteristics.iter().map(|(k, _)| *k).collect();
@@ -233,11 +233,21 @@ fn camera_service_has_the_six_stream_management_characteristics_and_active() {
             HapCharacteristic::Active,                            // 0xB0 (optional)
         ]
     );
-    // Initial values: 0x117/0x118 empty until the controller writes;
-    // 0x120 starts AVAILABLE (0).
+    // Initial values must be the HAP-NodeJS placeholders, not empty blobs:
+    // 0x117 = SESSION_CONTROL{SUSPEND_SESSION}, 0x118 = {STATUS: ERROR},
+    // 0x120 = AVAILABLE (0). An empty 0x118 is unparseable TLV and stalls
+    // stream setup — that was one of the "stuck on loading" causes.
     let values: Vec<&HapCharacteristicValue> = svc.characteristics.iter().map(|(_, v)| v).collect();
-    assert!(matches!(values[3], HapCharacteristicValue::Raw(v) if v.is_empty()));
-    assert!(matches!(values[4], HapCharacteristicValue::Raw(v) if v.is_empty()));
+    assert!(
+        matches!(values[3], HapCharacteristicValue::Raw(v) if v == &encode_selected_suspend()),
+        "0x117 must seed SESSION_CONTROL/SUSPEND, got {:?}",
+        values[3]
+    );
+    assert!(
+        matches!(values[4], HapCharacteristicValue::Raw(v) if v == &encode_setup_endpoints_error()),
+        "0x118 must seed STATUS=ERROR, got {:?}",
+        values[4]
+    );
     assert!(matches!(
         values[5],
         HapCharacteristicValue::Raw(ref v) if v == &camera::encode_streaming_status(STREAMING_STATUS_AVAILABLE)

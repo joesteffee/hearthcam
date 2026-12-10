@@ -1079,17 +1079,35 @@ async fn resource_response(
         .clamp(1, 4096) as u16;
 
     let Some(source) = snapshot_source else {
+        tracing::warn!("resource request with no snapshot source configured");
         return Response::plain(404, b"no snapshot source".to_vec());
     };
     // Snapshot generation shells out to ffmpeg; keep it off the async worker so
     // it cannot stall every other connection served by this runtime thread.
     let source = source.clone();
+    let started = std::time::Instant::now();
     let generated =
         tokio::task::spawn_blocking(move || source.snapshot(aid, width, height)).await;
     match generated {
-        Ok(Ok(jpeg)) => Response::bytes(200, HAP_JPEG, jpeg),
-        Ok(Err(error)) => Response::plain(404, error.to_string().into_bytes()),
-        Err(error) => Response::plain(500, error.to_string().into_bytes()),
+        Ok(Ok(jpeg)) => {
+            tracing::debug!(
+                ?aid,
+                width,
+                height,
+                bytes = jpeg.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "resource snapshot served"
+            );
+            Response::bytes(200, HAP_JPEG, jpeg)
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(?aid, %error, "resource snapshot failed");
+            Response::plain(404, error.to_string().into_bytes())
+        }
+        Err(error) => {
+            tracing::warn!(?aid, %error, "resource snapshot task panicked");
+            Response::plain(500, error.to_string().into_bytes())
+        }
     }
 }
 
