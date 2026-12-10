@@ -94,7 +94,10 @@ pub async fn run_homekit(
     match cfg.mode.as_str() {
         "single" => run_single(cfg, hub, cameras, &env, shutdown).await,
         "per-camera" => run_per_camera(cfg, hub, cameras, &env, shutdown).await,
-        other => bail!("homekit.mode must be \"single\" or \"per-camera\", got {other:?}"),
+        "bridge" => run_bridge(cfg, hub, cameras, &env, shutdown).await,
+        other => bail!(
+            "homekit.mode must be \"single\", \"bridge\" or \"per-camera\", got {other:?}"
+        ),
     }
 }
 
@@ -122,6 +125,14 @@ fn build_advertiser(cfg: &HomekitConfig, instance: &str) -> Result<Arc<dyn MdnsA
     }
 }
 
+/// HAP services of one bridged camera accessory: CameraRTPStreamManagement
+/// (0x110) + Microphone (0x112). ProtocolInformation (0xA2) belongs to the
+/// publishing accessory only — HAP-NodeJS puts it on the bridge root (aid 1) and
+/// never on bridged accessories.
+fn camera_accessory_services(cam: &CameraConfig) -> Vec<HapService> {
+    vec![hapcam::camera_service(cam), hapcam::microphone_service()]
+}
+
 /// Immutable per-run environment shared by the accessory builders and the
 /// media pump: which ffmpeg to run, where state and recordings live, and how
 /// to reach our own restream for snapshots.
@@ -134,14 +145,29 @@ pub struct MediaEnv {
     pub transcode: TranscodeConfig,
 }
 
+/// HAP topology of one server.
+///
+/// * `Standalone` — ONE accessory (aid 1) carrying every service. Several
+///   `0x110` camera services under one aid are not usable: iOS renders only the
+///   first one.
+/// * `Bridge` — one bridge root (aid 1) plus ONE accessory per camera
+///   (aid 2..n+1), which is what Scrypted and Homebridge publish. A single
+///   pairing code covers all cameras and each appears as its own tile.
+pub(crate) enum Topology {
+    Standalone {
+        entity: String,
+        services: Vec<HapService>,
+    },
+    Bridge,
+}
+
 /// Everything that identifies one accessory: its mDNS instance, port, pairing
-/// store, entity id, and the services/cameras it exposes.
+/// store, topology, and the cameras it exposes.
 pub(crate) struct AccessorySpec {
     instance: String,
     port: u16,
     pairings_path: PathBuf,
-    entity: String,
-    services: Vec<HapService>,
+    topology: Topology,
     cameras: Vec<CameraConfig>,
 }
 
@@ -157,12 +183,10 @@ async fn bring_up(
         instance,
         port,
         pairings_path,
-        entity,
-        services,
+        topology,
         cameras,
     } = spec;
     let instance = instance.as_str();
-    let entity = entity.as_str();
     let recordings_root = env.recordings_root.clone();
     let ffmpeg_bin = env.ffmpeg_bin.as_str();
     let restream = &env.restream;
@@ -203,44 +227,86 @@ async fn bring_up(
     let advertiser = build_advertiser(cfg, instance)?;
     let record = HapServiceRecord::bridge_with_setup_hash(instance, port, &device_id, setup_hash);
     let mut bridge = HapBridge::with_advertiser(record, advertiser.clone());
-    // hearthcam: standalone IP-camera accessory — the accessory itself is
-    // aid 1 (AccessoryInformation + camera service in one aid), not a bridge
-    // with a child accessory. Home Assistant's HomeKit integration requires
-    // standalone (non-bridged) cameras.
-    bridge.set_standalone(true);
-    let eid = EntityId::parse(entity).map_err(|e| anyhow!("entity id {entity}: {e}"))?;
-    bridge
-        .add_camera_accessory(&eid, services.clone())
-        .map_err(|e| anyhow!("register camera accessory: {e}"))?;
+    // entity id → camera name, for bridge mode: every camera is its own
+    // accessory, so a controller write's entity id names the camera directly.
+    let mut camera_by_entity: HashMap<String, String> = HashMap::new();
+    // Services of the single accessory the sink maps by service index; empty
+    // in bridge mode where the entity map is authoritative.
+    let mut sink_services: Vec<HapService> = Vec::new();
+    match topology {
+        Topology::Standalone { entity, services } => {
+            // Standalone IP-camera accessory — the accessory itself is aid 1
+            // (AccessoryInformation + camera services in one aid), not a
+            // bridge with child accessories.
+            bridge.set_standalone(true);
+            let eid =
+                EntityId::parse(entity.clone()).map_err(|e| anyhow!("entity id {entity}: {e}"))?;
+            let display = cameras.first().map(|c| c.name.as_str()).unwrap_or(&entity);
+            bridge
+                .add_camera_accessory_named(&eid, display, services.clone())
+                .map_err(|e| anyhow!("register camera accessory: {e}"))?;
+            sink_services = services;
+        }
+        Topology::Bridge => {
+            // One bridge + one accessory per camera, so iOS sees N cameras from
+            // a single pairing code (Scrypted / Homebridge layout).
+            for cam in &cameras {
+                let slug = hapcam::camera_slug(&cam.name);
+                let entity = format!("hearthcam.{slug}");
+                let eid = EntityId::parse(entity.clone())
+                    .map_err(|e| anyhow!("entity id {entity}: {e}"))?;
+                bridge
+                    .add_camera_accessory_named(&eid, &cam.name, camera_accessory_services(cam))
+                    .map_err(|e| anyhow!("register camera accessory {entity}: {e}"))?;
+                camera_by_entity.insert(entity, cam.name.clone());
+            }
+        }
+    }
 
     // Set c# from the exposed service set so a paired controller re-reads
     // /accessories when cameras are added or removed (hearthwise fix f294637).
     let c_number = bridge.configuration_number();
     bridge.service_record.configuration_number = c_number;
-    // Set category to 17 (IP Camera) so the Home app recognizes this as a
-    // camera accessory (11 is AlarmSystem; see Apple "Accessory Category
-    // Types" / HAP-NodeJS Categories).
-    bridge.service_record.category = 17;
-    // Set model to "HOMECORE Camera" so the Home app doesn't show "Bridge".
-    bridge.service_record.model = "HOMECORE Camera".into();
+    // Category 17 = IP Camera on a standalone camera accessory; a bridge root
+    // must advertise category 2 (Bridge) — HAP-NodeJS publishes bridges with
+    // `Categories.BRIDGE` and iOS distinguishes the two.
+    let (category, model) = match bridge.standalone() {
+        true => (17u16, "HOMECORE Camera"),
+        false => (2u16, "HOMECORE HAP Bridge"),
+    };
+    bridge.service_record.category = category;
+    bridge.service_record.model = model.into();
     info!(
         c_number,
-        "mDNS configuration number set, category 17 (IP Camera), model HOMECORE Camera"
+        category, model, "mDNS configuration number, category and model set"
     );
 
-    let sink = Arc::new(hapcam::HapCamSink::new(
-        bridge.clone(),
-        sessions,
-        &services,
-        &cameras,
-    ));
+    // The sink resolves the camera from the write's entity id in bridge mode
+    // and from the service index in standalone mode; both maps are derived from
+    // the services actually registered above.
+    let sink = Arc::new(
+        hapcam::HapCamSink::new(bridge.clone(), sessions, &sink_services, &cameras)
+            .with_entity_map(camera_by_entity),
+    );
+
     // Snapshot source for `POST /resource`: the Home app fills a camera tile
     // with a still before any video arrives, and shows "No Response" when the
     // request 404s. Prefer the live restream (a frame within ~1 s) over the
     // newest recorded segment (up to `segment_secs` stale).
     let live_base = restream.enabled.then(|| format!("rtsp://127.0.0.1:{}", restream.port));
-    let snapshot = Arc::new(hapcam::RecorderSnapshotSource::for_accessory(
-        &cameras,
+    // Accessory ids for snapshot lookup follow the same numbering the server
+    // emits: standalone → aid 1; bridge → aid 2 + (index in entity-id order).
+    let snapshot_cameras = if bridge.standalone() {
+        cameras.clone()
+    } else {
+        let mut ordered = cameras.clone();
+        ordered.sort_by_key(|cam| format!("hearthcam.{}", hapcam::camera_slug(&cam.name)));
+        ordered
+    };
+    let first_aid = if bridge.standalone() { 1 } else { 2 };
+    let snapshot = Arc::new(hapcam::RecorderSnapshotSource::for_accessory_from(
+        &snapshot_cameras,
+        first_aid,
         live_base.as_deref(),
         restream.token.as_deref(),
         recordings_root,
@@ -288,11 +354,13 @@ async fn run_single(
     let sessions = hapcam::new_shared_sessions();
     let handle = bring_up(
         AccessorySpec {
-            instance: "hearthcam".into(),
+            instance: "hearthcam-single".into(),
             port: cfg.port,
-            pairings_path: env.data_dir.join("homekit").join("pairings.json"),
-            entity: "hearthcam.camera".into(),
-            services,
+            pairings_path: env.data_dir.join("homekit").join("pairings-single.json"),
+            topology: Topology::Standalone {
+                entity: "hearthcam.camera".into(),
+                services,
+            },
             cameras: cameras.clone(),
         },
         &cfg,
@@ -316,6 +384,59 @@ async fn run_single(
         .await
         .map_err(|e| anyhow!("HAP shutdown: {e}"))?;
     info!("homekit single-mode server stopped");
+    Ok(())
+}
+
+/// `mode: bridge` — ONE HAP server on `cfg.port` publishing a bridge root with
+/// one bridged accessory per camera, so a single pairing code exposes every
+/// camera as its own tile (Scrypted / Homebridge layout).
+///
+/// This is the topology to prefer: iOS renders only the first `0x110` service
+/// of an accessory, so all cameras under one aid show up as one camera, while
+/// separate bridged accessories share the bridge's pairing and each render as
+/// an independent IP camera.
+async fn run_bridge(
+    cfg: HomekitConfig,
+    hub: TapHub,
+    cameras: Vec<CameraConfig>,
+    env: &MediaEnv,
+    mut shutdown: ShutdownRx,
+) -> Result<()> {
+    let sessions = hapcam::new_shared_sessions();
+    let exposed: Vec<String> = cameras.iter().map(|cam| cam.name.clone()).collect();
+    let handle = bring_up(
+        AccessorySpec {
+            instance: "hearthcam".into(),
+            port: cfg.port,
+            pairings_path: env.data_dir.join("homekit").join("pairings.json"),
+            topology: Topology::Bridge,
+            cameras: cameras.clone(),
+        },
+        &cfg,
+        sessions.clone(),
+        env,
+    )
+    .await?;
+    info!(
+        cameras = %exposed.join(", "),
+        "homekit bridge mode: one pairing code, one accessory per camera"
+    );
+
+    let pump = tokio::spawn(run_pump(
+        hub,
+        sessions,
+        cameras,
+        env.transcode.clone(),
+        env.ffmpeg_bin.clone(),
+        shutdown.resubscribe(),
+    ));
+    let _ = shutdown.recv().await;
+    pump.abort();
+    handle
+        .shutdown()
+        .await
+        .map_err(|e| anyhow!("HAP shutdown: {e}"))?;
+    info!("homekit bridge-mode server stopped");
     Ok(())
 }
 
@@ -353,8 +474,10 @@ async fn run_per_camera(
                     .data_dir
                     .join("homekit")
                     .join(format!("pairings-{slug}.json")),
-                entity: format!("hearthcam.{slug}"),
-                services,
+                topology: Topology::Standalone {
+                    entity: format!("hearthcam.{slug}"),
+                    services,
+                },
                 cameras: vec![cam.clone()],
             },
             &cfg,

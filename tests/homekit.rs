@@ -564,3 +564,153 @@ fn rtp_params_ssrc_and_mtu_are_little_endian() {
         "MaxMTU 1400 must be little-endian 78 05"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `/accessories` shape — pinned against a working HAP-NodeJS camera
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accessories_json_matches_a_reference_camera_shape() {
+    use homecore::entity::EntityId;
+    use homecore_hap::mdns::HapServiceRecord;
+    use homecore_hap::HapBridge;
+
+    let record = HapServiceRecord::bridge("HOMECORE Camera", 51830, "AA:BB:CC:DD:EE:FF");
+    let mut bridge = HapBridge::new(record);
+    bridge.set_standalone(true);
+    bridge
+        .add_camera_accessory(
+            &EntityId::parse("hearthcam.front").unwrap(),
+            vec![
+                camera_service(&cam("front", false)),
+                microphone_service(),
+                protocol_information_service(),
+            ],
+        )
+        .unwrap();
+
+    let body = homecore_hap::server::accessories_json(&bridge);
+    let accessories = body["accessories"].as_array().unwrap();
+    assert_eq!(accessories.len(), 1, "standalone accessory is aid 1 only");
+    assert_eq!(accessories[0]["aid"], serde_json::json!(1));
+
+    let services = accessories[0]["services"].as_array().unwrap();
+    let types: Vec<&str> = services
+        .iter()
+        .map(|s| s["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, vec!["3E", "110", "112", "A2"]);
+
+    // HAP-NodeJS never marks a camera accessory's service primary, and tagging
+    // AccessoryInformation primary makes iOS treat it as a non-camera.
+    assert!(
+        services.iter().all(|s| s.get("primary").is_none()),
+        "no service may carry a `primary` key: {types:?}"
+    );
+
+    // AccessoryInformation carries the six required characteristics.
+    let ai: Vec<&str> = services[0]["characteristics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(ai, vec!["14", "20", "21", "23", "30", "52"]);
+
+    // Camera service: the seven stream-management characteristics, with
+    // 0x118 seeded as STATUS=ERROR and 0x117 as SUSPEND and B0 as uint8.
+    let camera_chars = services[1]["characteristics"].as_array().unwrap();
+    let kinds: Vec<&str> = camera_chars
+        .iter()
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["114", "115", "116", "117", "118", "120", "B0"]);
+    for characteristic in camera_chars.iter().take(6) {
+        assert_eq!(characteristic["format"], "tlv8");
+    }
+    assert_eq!(camera_chars[6]["format"], "uint8");
+    assert_eq!(camera_chars[6]["value"], serde_json::json!(1));
+
+    // Microphone: Mute (bool) + Volume (uint8 percentage with bounds).
+    let mic = services[2]["characteristics"].as_array().unwrap();
+    assert_eq!(mic.len(), 2);
+    assert_eq!(mic[0]["type"], "11A");
+    assert_eq!(mic[1]["type"], "119");
+    assert_eq!(mic[1]["minValue"], serde_json::json!(0));
+    assert_eq!(mic[1]["maxValue"], serde_json::json!(100));
+
+    // Protocol Information: Version = "1.1.0" as a plain string.
+    let proto = services[3]["characteristics"].as_array().unwrap();
+    assert_eq!(proto[0]["type"], "37");
+    assert_eq!(proto[0]["format"], "string");
+    assert_eq!(proto[0]["value"], serde_json::json!("1.1.0"));
+}
+
+#[test]
+fn bridge_mode_gives_each_camera_its_own_accessory() {
+    // The topology that makes N cameras visible from ONE pairing code:
+    // aid 1 is the bridge root (AccessoryInformation + ProtocolInformation),
+    // aid 2..n+1 are one accessory per camera. iOS renders only the first
+    // 0x110 service of an accessory, so cameras must not share one aid.
+    use homecore::entity::EntityId;
+    use homecore_hap::mdns::HapServiceRecord;
+    use homecore_hap::HapBridge;
+    use serde_json::json;
+
+    let record = HapServiceRecord::bridge("HOMECORE HAP Bridge", 51830, "AA:BB:CC:DD:EE:FF");
+    let bridge = HapBridge::new(record);
+
+    for name in ["front", "porch", "garage"] {
+        let cam = cam(name, false);
+        let entity = format!("hearthcam.{}", hearthcam::homekit::camera_slug(name));
+        bridge
+            .add_camera_accessory_named(
+                &EntityId::parse(entity).expect("entity"),
+                name,
+                vec![camera_service(&cam), microphone_service()],
+            )
+            .expect("register");
+    }
+
+    let accessories = homecore_hap::server::accessories_json(&bridge);
+    let list = accessories["accessories"].as_array().expect("array");
+    // One entry per camera plus the bridge root.
+    assert_eq!(list.len(), 4, "bridge root + one accessory per camera");
+
+    assert_eq!(list[0]["aid"], json!(1), "bridge root is aid 1");
+    let root_types: Vec<&str> = list[0]["services"]
+        .as_array()
+        .expect("services")
+        .iter()
+        .map(|s| s["type"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        root_types,
+        vec!["3E", "A2"],
+        "bridge root carries AccessoryInformation and ProtocolInformation"
+    );
+
+    // aids 2.. are sorted by entity id: front, garage, porch.
+    let expected = ["hearthcam.front", "hearthcam.garage", "hearthcam.porch"];
+    for (index, entity) in expected.iter().enumerate() {
+        let entry = &list[index + 1];
+        assert_eq!(entry["aid"], json!(index as u64 + 2));
+        let types: Vec<&str> = entry["services"]
+            .as_array()
+            .expect("services")
+            .iter()
+            .map(|s| s["type"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            types,
+            vec!["3E", "110", "112"],
+            "{entity}: bridged accessory must NOT carry ProtocolInformation"
+        );
+        // AccessoryInformation Name (0x23) must be the camera name, not the
+        // namespaced entity id — the Home app titles the tile with it.
+        let display = entry["services"][0]["characteristics"][3]["value"]
+            .as_str()
+            .expect("name");
+        assert_eq!(display, entity.trim_start_matches("hearthcam."));
+    }
+}

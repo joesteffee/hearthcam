@@ -29,6 +29,11 @@ pub struct HapService {
 #[derive(Debug, Clone)]
 pub struct ExposedAccessory {
     pub entity_id: EntityId,
+    /// Human-readable accessory name shown by the controller (HAP
+    /// `AccessoryInformation.Name`, 0x23). Defaults to the entity id; camera
+    /// accessories set it to the camera name so the Home app does not display
+    /// a namespaced entity id as the tile title.
+    pub display_name: String,
     pub accessory_type: HapAccessoryType,
     pub mapping: AccessoryMapping,
     /// hearthcam: service list. `services[0]` mirrors `mapping` for legacy
@@ -127,6 +132,7 @@ impl HapBridge {
         }];
         let exposed = ExposedAccessory {
             entity_id: entity_id.clone(),
+            display_name: entity_id.as_str().to_owned(),
             accessory_type,
             mapping,
             services,
@@ -186,9 +192,22 @@ impl HapBridge {
         entity_id: &EntityId,
         services: Vec<HapService>,
     ) -> Result<(), HapError> {
+        self.add_camera_accessory_named(entity_id, entity_id.as_str(), services)
+    }
+
+    /// Same as [`Self::add_camera_accessory`], but with the accessory's
+    /// display name set explicitly (the camera's own name rather than the
+    /// namespaced entity id).
+    pub fn add_camera_accessory_named(
+        &self,
+        entity_id: &EntityId,
+        display_name: &str,
+        services: Vec<HapService>,
+    ) -> Result<(), HapError> {
         let service_count = services.len();
         let exposed = ExposedAccessory {
             entity_id: entity_id.clone(),
+            display_name: display_name.to_owned(),
             accessory_type: HapAccessoryType::Camera,
             mapping: AccessoryMapping {
                 accessory_type: HapAccessoryType::Camera,

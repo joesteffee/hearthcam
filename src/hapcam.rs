@@ -437,6 +437,11 @@ pub fn service_camera_map(services: &[HapService], cameras: &[CameraConfig]) -> 
 pub struct HapCamSink {
     pub bridge: HapBridge,
     pub sessions: SharedSessions,
+    /// `entity_id` → camera name. Bridge mode gives every camera its own
+    /// accessory (and therefore its own entity id), so this is the natural
+    /// lookup there; single-accessory mode shares one entity id and has to
+    /// fall back to the service-index map below.
+    pub camera_by_entity: HashMap<String, String>,
     /// Camera for each camera-service index, in the order the services were
     /// registered. Service lists interleave other services (the HAP
     /// `Microphone` 0x112 sits between camera services in multi-camera mode),
@@ -459,8 +464,30 @@ impl HapCamSink {
         Self {
             bridge,
             sessions,
+            camera_by_entity: HashMap::new(),
             camera_by_service: service_camera_map(services, cameras),
         }
+    }
+
+    /// Bridge mode: every camera is its own accessory, so the write's entity id
+    /// identifies the camera directly. Entity ids follow
+    /// `hearthcam.<slug>`; the map is built from the same list registered with
+    /// the bridge.
+    pub fn with_entity_map(mut self, camera_by_entity: HashMap<String, String>) -> Self {
+        self.camera_by_entity = camera_by_entity;
+        self
+    }
+
+    /// Camera a controller write belongs to: entity map first (bridge mode),
+    /// then the per-accessory service-index map (single-accessory mode).
+    fn camera_for(&self, w: &CharacteristicWrite) -> String {
+        if let Some(camera) = self.camera_by_entity.get(&w.entity_id) {
+            return camera.clone();
+        }
+        self.camera_by_service
+            .get(w.service_index)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn decode_write(value: &serde_json::Value) -> Result<Vec<u8>, HapError> {
@@ -499,11 +526,7 @@ impl HapCamSink {
         // RtpSession binds its own send socket (0.0.0.0:0); the 0x118
         // response carries the resulting local IP:port so the controller can
         // reach us (NAT/container-bridge case).
-        let camera = self
-            .camera_by_service
-            .get(w.service_index)
-            .cloned()
-            .unwrap_or_default();
+        let camera = self.camera_for(w);
         if camera.is_empty() {
             // A SetupEndpoints write that arrives on a non-camera service
             // index cannot be routed to a stream; answer with a live session
@@ -682,11 +705,14 @@ pub struct RecorderSnapshotSource {
 }
 
 impl RecorderSnapshotSource {
-    /// Build the source for one accessory holding `cameras` (per-camera mode:
-    /// exactly one camera at aid 1). `live_base` is the restream base URL
-    /// (`rtsp://host:port`) when the restream is enabled.
-    pub fn for_accessory(
+    /// Build the source for one server holding `cameras`; `first_aid` is the
+    /// accessory id of the first camera in `cameras` (standalone accessory =
+    /// 1, bridged accessories = 2 because aid 1 is the bridge root).
+    /// `live_base` is the restream base URL (`rtsp://host:port`) when the
+    /// restream is enabled.
+    pub fn for_accessory_from(
         cameras: &[CameraConfig],
+        first_aid: u64,
         live_base: Option<&str>,
         token: Option<&str>,
         recordings_root: std::path::PathBuf,
@@ -695,7 +721,7 @@ impl RecorderSnapshotSource {
         let mut live_urls = HashMap::new();
         let mut camera_by_aid = HashMap::new();
         for (index, camera) in cameras.iter().enumerate() {
-            camera_by_aid.insert(index as u64 + 1, camera.name.clone());
+            camera_by_aid.insert(index as u64 + first_aid, camera.name.clone());
             if let Some(base) = live_base {
                 let tier = camera
                     .streams

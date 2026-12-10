@@ -912,9 +912,26 @@ pub fn accessories_json(bridge: &HapBridge) -> Value {
     let mut output = if bridge.standalone() {
         Vec::new()
     } else {
+        // The bridge root itself is aid 1: AccessoryInformation plus the HAP
+        // `ProtocolInformation` service (0xA2 / Version 0x37) that HAP-NodeJS
+        // adds to the publishing accessory only — bridged camera accessories
+        // (aid 2+) do NOT carry it.
         vec![json!({
             "aid": 1,
-            "services": [accessory_information(1, "HOMECORE Camera")]
+            "services": [
+                accessory_information(1, "HOMECORE Camera"),
+                json!({
+                    "iid": 8,
+                    "type": "A2",
+                    "characteristics": [{
+                        "iid": 9,
+                        "type": "37",
+                        "perms": ["pr"],
+                        "format": "string",
+                        "value": "1.1.0"
+                    }]
+                })
+            ]
         })]
     };
     for (aid, accessory) in accessories {
@@ -956,7 +973,7 @@ pub fn accessories_json(bridge: &HapBridge) -> Value {
         }
         output.push(json!({
             "aid": aid,
-            "services": std::iter::once(accessory_information_for_type(1, accessory.entity_id.as_str(), accessory.accessory_type))
+            "services": std::iter::once(accessory_information_for_type(1, accessory.display_name.as_str(), accessory.accessory_type))
                 .chain(services)
                 .collect::<Vec<_>>(),
         }));
@@ -1142,15 +1159,16 @@ fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
         //    (iids 2..=6 of its service 1);
         // 3. the regular service-list characteristics.
         let value = if aid == 1 && !bridge.standalone() {
-            accessory_information_value(iid, "HOMECORE Camera", HapAccessoryType::Camera)
+            // 9 is the bridge stub's ProtocolInformation Version (0x37).
+            if iid == 9 {
+                Some(json!("1.1.0"))
+            } else {
+                accessory_information_value(iid, "HOMECORE Camera", HapAccessoryType::Camera)
+            }
         } else if let Some((_, accessory)) =
             accessories.iter().find(|(candidate, _)| *candidate == aid)
         {
-            accessory_information_value(
-                iid,
-                accessory.entity_id.as_str(),
-                accessory.accessory_type,
-            )
+            accessory_information_value(iid, accessory.display_name.as_str(), accessory.accessory_type)
             .or_else(|| {
                 let (s, kind) = locate_characteristic(accessory, iid)?;
                 accessory_characteristic_value(accessory, s, kind)

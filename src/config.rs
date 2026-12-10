@@ -273,8 +273,8 @@ impl Config {
             }
         }
         anyhow::ensure!(
-            matches!(self.homekit.mode.as_str(), "single" | "per-camera"),
-            "homekit.mode must be \"single\" or \"per-camera\", got {:?}",
+            matches!(self.homekit.mode.as_str(), "single" | "bridge" | "per-camera"),
+            "homekit.mode must be \"single\", \"bridge\" or \"per-camera\", got {:?}",
             self.homekit.mode
         );
         anyhow::ensure!(
