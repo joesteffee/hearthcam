@@ -903,7 +903,8 @@ fn pairing_identifier(tlv: &Tlv8) -> Option<String> {
     Some(identifier.to_owned())
 }
 
-fn accessories_json(bridge: &HapBridge) -> Value {
+#[doc(hidden)]
+pub fn accessories_json(bridge: &HapBridge) -> Value {
     let accessories = indexed_accessories(bridge);
     // hearthcam: in standalone mode the accessory itself is aid 1 and each
     // accessory emits its own AccessoryInformation (service iid 1), so the
@@ -943,10 +944,13 @@ fn accessories_json(bridge: &HapBridge) -> Value {
                 }
                 characteristics.push(characteristic);
             }
+            // NOTE: no `primary` key. HAP only wants `primary: true` on an
+            // accessory's primary service, and HAP-NodeJS never marks a
+            // camera accessory at all; tagging AccessoryInformation as
+            // primary made iOS treat the camera as a non-camera accessory.
             services.push(json!({
                 "iid": 8 + 8 * s as u64,
                 "type": service_type(service.kind),
-                "primary": s == 0,
                 "characteristics": characteristics,
             }));
         }
@@ -1357,6 +1361,7 @@ fn characteristic_value(value: &HapCharacteristicValue) -> Value {
         HapCharacteristicValue::Bool(value) => json!(value),
         HapCharacteristicValue::UInt8(value) => json!(value),
         HapCharacteristicValue::Float(value) => json!(value),
+        HapCharacteristicValue::Text(text) => json!(text),
         // hearthcam: tlv8 characteristics travel as base64 strings (HAP+JSON).
         HapCharacteristicValue::Raw(bytes) => json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
     }
@@ -1435,6 +1440,7 @@ fn characteristic_format(value: &HapCharacteristicValue) -> &'static str {
         HapCharacteristicValue::Bool(_) => "bool",
         HapCharacteristicValue::UInt8(_) => "uint8",
         HapCharacteristicValue::Float(_) => "float",
+        HapCharacteristicValue::Text(_) => "string",
         // hearthcam:
         HapCharacteristicValue::Raw(_) => "tlv8",
     }
@@ -1460,6 +1466,9 @@ fn service_type(kind: HapAccessoryType) -> &'static str {
         HapAccessoryType::Camera => "110",
         // hearthcam: Microphone (0x112) — audio source for a camera accessory.
         HapAccessoryType::Microphone => "112",
+        // hearthcam: ProtocolInformation (HAP-NodeJS adds it to every primary
+        // accessory when publishing).
+        HapAccessoryType::ProtocolInformation => "A2",
     }
 }
 
@@ -1494,6 +1503,8 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::Active => "B0",
         // hearthcam: AccessoryInformation `Identify` (0x14).
         HapCharacteristic::Identify => "14",
+        // hearthcam: ProtocolInformation `Version` (0x37).
+        HapCharacteristic::Version => "37",
     }
 }
 

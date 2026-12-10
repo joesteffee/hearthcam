@@ -44,6 +44,11 @@ pub enum HapAccessoryType {
     /// accessory; required by the IP-camera profile when the camera sends
     /// audio. Added by the hearthcam fork.
     Microphone,
+    /// hearthcam: HAP `ProtocolInformation` (0xA2) — carries the HAP protocol
+    /// version (`Version`, 0x37 = "1.1.0"). HAP-NodeJS adds this service to
+    /// every primary accessory at publish time; iOS uses it to decide which
+    /// features it may use with the accessory.
+    ProtocolInformation,
 }
 
 impl HapAccessoryType {
@@ -63,6 +68,7 @@ impl HapAccessoryType {
         // hearthcam: camera service added to the catalogue.
         HapAccessoryType::Camera,
         HapAccessoryType::Microphone,
+        HapAccessoryType::ProtocolInformation,
     ];
 }
 
@@ -131,6 +137,9 @@ pub enum HapCharacteristic {
     /// `AccessoryInformation` (0x3E). HAP-NodeJS declares six required
     /// characteristics there and iOS validates the set.
     Identify,
+    /// hearthcam: `Version` (0x37, string, pr) on `ProtocolInformation`
+    /// (0xA2). HAP-NodeJS sets it to `"1.1.0"` for every accessory.
+    Version,
 }
 
 /// Typed value carried by a HAP characteristic update.
@@ -143,6 +152,9 @@ pub enum HapCharacteristicValue {
     /// 0x120). The server serialises this as a base64 string (HAP+JSON
     /// `tlv8` format); serde form is only used in tests.
     Raw(Vec<u8>),
+    /// hearthcam: plain `string` characteristic value — e.g. `Version` (0x37)
+    /// on `ProtocolInformation` (0xA2).
+    Text(String),
 }
 
 #[cfg(test)]
@@ -151,8 +163,9 @@ mod tests {
 
     #[test]
     fn all_accessory_types_defined() {
-        // hearthcam: 13 now (Camera + Microphone added to the upstream 11).
-        assert_eq!(HapAccessoryType::ALL.len(), 13);
+        // hearthcam: 14 now (Camera + Microphone + ProtocolInformation added
+        // to the upstream 11).
+        assert_eq!(HapAccessoryType::ALL.len(), 14);
         // Spot-check each variant is present.
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Lightbulb));
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Switch));

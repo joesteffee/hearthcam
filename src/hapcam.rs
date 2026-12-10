@@ -210,6 +210,24 @@ pub fn camera_service(_camera: &CameraConfig) -> HapService {
 
 /// HAP Microphone service (0x112) for one camera accessory: the required
 /// `Mute` characteristic. Listen-in audio (no two-way audio in Phase 1).
+/// HAP Protocol Information service (0xA2) with the HAP protocol `Version`
+/// (0x37) = "1.1.0".
+///
+/// HAP-NodeJS adds this to every primary accessory inside `publish()`
+/// (`service.setCharacteristic(Characteristic.Version,
+/// CiaoAdvertiser.protocolVersionService)`), and iOS reads it to decide which
+/// HAP features the accessory supports. Omitting it makes an otherwise valid
+/// camera accessory look incomplete to the Home app.
+pub fn protocol_information_service() -> HapService {
+    HapService {
+        kind: HapAccessoryType::ProtocolInformation,
+        characteristics: vec![(
+            HapCharacteristic::Version,
+            HapCharacteristicValue::Text("1.1.0".to_owned()),
+        )],
+    }
+}
+
 pub fn microphone_service() -> HapService {
     HapService {
         kind: HapAccessoryType::Microphone,

@@ -9,7 +9,8 @@ use hearthcam::config::{CameraConfig, StreamConfig};
 use hearthcam::homekit::{
     aac_au_to_rtp_payload, annexb_split, avcc_to_annexb, camera_service, camera_slug,
     encode_selected_suspend, encode_setup_endpoints_error, microphone_service, needs_transcode,
-    next_free_ts, rtp_ts, select_cameras, select_encoder, service_camera_map, transcode_args,
+    next_free_ts, protocol_information_service, rtp_ts, select_cameras, select_encoder,
+    service_camera_map, transcode_args,
     AUDIO_CLOCK, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY, VIDEO_CLOCK,
 };
 use hearthcam::rtp;
@@ -281,6 +282,20 @@ fn service_camera_map_skips_interleaved_microphone_services() {
     assert!(map[3].is_empty());
     assert_eq!(map[4], "garage");
     assert!(map[5].is_empty());
+}
+
+#[test]
+fn protocol_information_service_carries_hap_version() {
+    // HAP-NodeJS adds ProtocolInformation (0xA2) with Version (0x37) = "1.1.0"
+    // to every primary accessory at publish time.
+    let svc = protocol_information_service();
+    assert_eq!(svc.kind, HapAccessoryType::ProtocolInformation);
+    assert_eq!(svc.characteristics.len(), 1);
+    assert_eq!(svc.characteristics[0].0, HapCharacteristic::Version);
+    assert_eq!(
+        svc.characteristics[0].1,
+        HapCharacteristicValue::Text("1.1.0".to_owned())
+    );
 }
 
 #[test]

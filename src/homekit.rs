@@ -39,7 +39,8 @@ pub use hapcam::{
     aac_au_to_rtp_payload, annexb_split, avcc_to_annexb, camera_service, camera_slug,
     encode_selected_suspend, encode_setup_endpoints_error, encode_streaming_status,
     encode_supported_audio, encode_supported_rtp, encode_supported_video,
-    microphone_service, needs_transcode, new_shared_sessions, next_free_ts, rtp_ts, select_cameras,
+    microphone_service, needs_transcode, new_shared_sessions, next_free_ts,
+    protocol_information_service, rtp_ts, select_cameras,
     select_encoder, service_camera_map, transcode_args, HapCamSink, AUDIO_CLOCK, DEFAULT_AUDIO_PT,
     DEFAULT_MAX_MTU, DEFAULT_VIDEO_PT, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY, SESSION_TIMEOUT,
     VIDEO_CLOCK,
@@ -283,6 +284,7 @@ async fn run_single(
         services.push(hapcam::camera_service(cam));
         services.push(hapcam::microphone_service());
     }
+    services.push(hapcam::protocol_information_service());
     let sessions = hapcam::new_shared_sessions();
     let handle = bring_up(
         AccessorySpec {
@@ -336,8 +338,13 @@ async fn run_per_camera(
             .port
             .checked_add(i as u16)
             .ok_or_else(|| anyhow!("homekit port overflow at camera {i}"))?;
-        // 0x110 camera service + 0x112 Microphone service (required Mute).
-        let services = vec![hapcam::camera_service(cam), hapcam::microphone_service()];
+        // 0x110 camera service + 0x112 Microphone service (required Mute)
+        // + 0xA2 ProtocolInformation (HAP version, added by HAP-NodeJS).
+        let services = vec![
+            hapcam::camera_service(cam),
+            hapcam::microphone_service(),
+            hapcam::protocol_information_service(),
+        ];
         let handle = bring_up(
             AccessorySpec {
                 instance,
