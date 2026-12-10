@@ -345,6 +345,9 @@ pub struct RtpSession {
     pub audio_base: Option<u64>,
     pub last_send: Instant,
     pub socket: UdpSocket,
+    /// Set when the session starts/resumes so the next video AU is prefixed
+    /// with the camera's cached SPS/PPS (a decoder cannot start without them).
+    pub need_params: bool,
 }
 
 impl RtpSession {
@@ -384,6 +387,7 @@ impl RtpSession {
             audio_base: None,
             last_send: Instant::now(),
             socket: UdpSocket::bind("0.0.0.0:0").context("bind RTP send socket")?,
+            need_params: true,
         })
     }
 }
@@ -404,6 +408,13 @@ fn route_local_ip(peer: SocketAddr) -> Option<String> {
 #[derive(Default)]
 pub struct SessionState {
     pub sessions: HashMap<String, RtpSession>,
+    /// Latest SPS/PPS NAL pair seen per camera name.
+    ///
+    /// Cameras emit SPS/PPS only with some IDRs (a Reolink re-sends them every
+    /// ~10 keyframes), but a decoder that joins mid-GOP needs them before the
+    /// first frame it receives. The pump stores them here and every session
+    /// replays them exactly once when it starts or resumes streaming.
+    pub params_cache: HashMap<String, (Vec<u8>, Vec<u8>)>,
 }
 
 pub type SharedSessions = Arc<Mutex<SessionState>>;
@@ -638,6 +649,7 @@ impl HapCamSink {
                                     }
                                 }
                                 sess.streaming = true;
+                                sess.need_params = true;
                                 sess.last_send = Instant::now();
                                 debug!(session = %session_id, pt = sess.video_pt, apt = sess.audio_pt, mtu = sess.max_mtu, "streaming started");
                             }
@@ -647,6 +659,7 @@ impl HapCamSink {
                             }
                             SESSION_COMMAND_RESUME => {
                                 sess.streaming = true;
+                                sess.need_params = true;
                                 sess.last_send = Instant::now();
                                 debug!(session = %session_id, "stream resumed");
                             }
@@ -952,6 +965,8 @@ fn send_video_au_ts_impl(
         return Ok(0);
     }
     let mut st = sessions.lock().expect("sessions mutex");
+    // Cloned before the mutable session iteration; the cache is tiny (two NALs).
+    let params: HashMap<String, (Vec<u8>, Vec<u8>)> = st.params_cache.clone();
     let mut sent = 0;
     for sess in st.sessions.values_mut() {
         if sess.camera != camera {
@@ -966,6 +981,26 @@ fn send_video_au_ts_impl(
                 rtp_ts(pts_ms, base, VIDEO_CLOCK)
             }
             VideoTs::Explicit(ts) => ts,
+        };
+        // Prefix the camera's cached SPS/PPS exactly once per session start:
+        // without them the decoder cannot build a picture until the camera
+        // happens to re-emit parameter sets (which can take a minute).
+        let with_params: Vec<Vec<u8>>;
+        let au = if sess.need_params {
+            sess.need_params = false;
+            match params.get(&sess.camera) {
+                Some((sps, pps)) if !sps.is_empty() && !pps.is_empty() => {
+                    let mut v = Vec::with_capacity(au.len() + 2);
+                    v.push(sps.clone());
+                    v.push(pps.clone());
+                    v.extend(au.iter().cloned());
+                    with_params = v;
+                    with_params.as_slice()
+                }
+                _ => au,
+            }
+        } else {
+            au
         };
         let payloads = rtp::h264_au_to_rtp_payloads(au, sess.max_mtu);
         let last = payloads.len().saturating_sub(1);

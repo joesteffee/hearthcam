@@ -627,6 +627,20 @@ async fn run_pump(
                             continue;
                         }
                         *seen.entry((cam.clone(), key.tier.clone())).or_default() += 1;
+                        // Cache parameter sets so a session that starts
+                        // mid-GOP can be primed immediately.
+                        if crate::rtp::is_sps(&nal) || crate::rtp::is_pps(&nal) {
+                            let mut st = sessions.lock().expect("sessions mutex");
+                            let entry = st
+                                .params_cache
+                                .entry(cam.clone())
+                                .or_insert_with(|| (Vec::new(), Vec::new()));
+                            if crate::rtp::is_sps(&nal) {
+                                entry.0 = nal.clone();
+                            } else {
+                                entry.1 = nal.clone();
+                            }
+                        }
                         if transcoders.contains_key(cam.as_str()) {
                             if let Some(t) = transcoders.get_mut(cam.as_str()) {
                                 t.feed(&nal);
