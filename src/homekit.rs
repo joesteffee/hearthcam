@@ -529,25 +529,32 @@ async fn run_pump(
     // `main` + `sub`), and both taps are tagged with the same camera name, so
     // without this filter the pump would interleave two independent streams
     // into one HAP session (and feed the HEVC transcoder H.264 `sub` frames).
-    // Prefer `main`; fall back to the first declared tier.
+    // Prefer a tier that is already H.264: HomeKit only accepts H.264, and a
+    // Reolink publishes an HEVC `main` next to an H.264 `sub`. Streaming the
+    // sub costs no CPU at all, while transcoding main costs a full encode of a
+    // 4608x1728 stream per camera. Only a camera with NO H.264 tier anywhere is
+    // transcoded.
     let exposed: HashSet<String> = cameras.iter().map(|c| c.name.clone()).collect();
     let mut tier_by_camera: HashMap<String, String> = HashMap::new();
+    let mut tier_is_h265: HashMap<String, bool> = HashMap::new();
     for cam in &cameras {
-        let tier = cam
+        let chosen = cam
             .streams
             .iter()
-            .find(|s| s.tier == "main")
-            .or_else(|| cam.streams.first())
-            .map(|s| s.tier.clone());
-        if let Some(tier) = tier {
-            tier_by_camera.insert(cam.name.clone(), tier);
+            .find(|s| s.tier == "main" && !s.h265)
+            .or_else(|| cam.streams.iter().find(|s| !s.h265))
+            .or_else(|| cam.streams.iter().find(|s| s.tier == "main"))
+            .or_else(|| cam.streams.first());
+        if let Some(stream) = chosen {
+            tier_by_camera.insert(cam.name.clone(), stream.tier.clone());
+            tier_is_h265.insert(cam.name.clone(), stream.h265);
         }
     }
 
-    // H.265 cameras get their own transcoder (one ffmpeg process each).
+    // Cameras whose chosen tier is HEVC get their own transcoder.
     let h265_cameras: Vec<String> = cameras
         .iter()
-        .filter(|c| c.streams.iter().any(|s| s.h265))
+        .filter(|c| tier_is_h265.get(&c.name).copied().unwrap_or(false))
         .map(|c| c.name.clone())
         .collect();
     let needs_tc = !h265_cameras.is_empty();
