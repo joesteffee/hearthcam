@@ -170,6 +170,13 @@ pub fn camera_service(_camera: &CameraConfig) -> HapService {
                 HapCharacteristic::StreamingStatus,
                 HapCharacteristicValue::Raw(encode_streaming_status(STREAMING_STATUS_AVAILABLE)),
             ),
+            // Optional per HAP but set `true` by every reference implementation
+            // (HAP-NodeJS `constructService`); HAP-NodeJS refuses stream setup
+            // while it is false, so advertise it rather than omit it.
+            (
+                HapCharacteristic::Active,
+                HapCharacteristicValue::Bool(true),
+            ),
         ],
     }
 }
@@ -797,6 +804,12 @@ impl CharacteristicWriteSink for HapCamSink {
             // but a no-op in Phase 1 (listen-in audio only, no two-way audio).
             HapCharacteristic::Mute => {
                 debug!(entity = %w.entity_id, "Mute write accepted (no-op in Phase 1)");
+                Ok(())
+            }
+            // hearthcam: camera `Active` (0xB0) — the Home app may toggle it;
+            // streaming state is driven by 0x117 commands, so accept and log.
+            HapCharacteristic::Active => {
+                debug!(entity = %w.entity_id, value = %w.value, "Active write accepted");
                 Ok(())
             }
             other => Err(HapError::Protocol(format!(

@@ -232,7 +232,16 @@ impl HapBridge {
                             let char_names: Vec<String> = svc
                                 .characteristics
                                 .iter()
-                                .map(|(kind, _)| format!("{kind:?}"))
+                                .map(|(kind, value)| match value {
+                                    // Include the TLV8 payload digest: a value
+                                    // fix (e.g. the little-endian video
+                                    // attributes) must bump c# or iOS keeps
+                                    // using its cached accessory definition.
+                                    HapCharacteristicValue::Raw(bytes) => {
+                                        format!("{kind:?}#{}", fnv1a_hex(bytes))
+                                    }
+                                    _ => format!("{kind:?}"),
+                                })
                                 .collect();
                             format!("{:?}({})", svc.kind, char_names.join(","))
                         })
@@ -242,6 +251,9 @@ impl HapBridge {
             })
             .collect();
         pairs.sort();
+        // `c#` must change whenever the exposed payload changes, otherwise the
+        // controller keeps serving its cached accessory definition (this is
+        // exactly how the big-endian video attributes survived a redeploy).
         let mut hash: u32 = 0x811c_9dc5;
         for (entity, chars) in &pairs {
             for byte in entity.as_bytes() {
@@ -345,6 +357,17 @@ impl HapBridge {
             .await?;
         Ok(())
     }
+}
+
+/// FNV-1a over a TLV8 payload, hex-encoded — feeds `configuration_number` so a
+/// payload-only fix still bumps `c#`.
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in bytes {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 #[cfg(test)]

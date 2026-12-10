@@ -217,7 +217,7 @@ fn needs_transcode_flag_matches_h265_streams() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn camera_service_has_the_six_stream_management_characteristics() {
+fn camera_service_has_the_six_stream_management_characteristics_and_active() {
     let svc = camera_service(&cam("front", false));
     assert_eq!(svc.kind, HapAccessoryType::Camera);
     let kinds: Vec<HapCharacteristic> = svc.characteristics.iter().map(|(k, _)| *k).collect();
@@ -230,6 +230,7 @@ fn camera_service_has_the_six_stream_management_characteristics() {
             HapCharacteristic::SelectedRTPStreamConfiguration,    // 0x117
             HapCharacteristic::SetupEndpoints,                    // 0x118
             HapCharacteristic::StreamingStatus,                   // 0x120
+            HapCharacteristic::Active,                            // 0xB0 (optional)
         ]
     );
     // Initial values: 0x117/0x118 empty until the controller writes;
@@ -241,6 +242,9 @@ fn camera_service_has_the_six_stream_management_characteristics() {
         values[5],
         HapCharacteristicValue::Raw(ref v) if v == &camera::encode_streaming_status(STREAMING_STATUS_AVAILABLE)
     ));
+    // `Active` (0xB0) is optional per HAP but every reference implementation
+    // sends it `true`; HAP-NodeJS refuses stream setup while it is false.
+    assert!(matches!(values[6], HapCharacteristicValue::Bool(true)));
 }
 
 #[test]

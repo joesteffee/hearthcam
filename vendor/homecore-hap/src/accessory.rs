@@ -115,6 +115,11 @@ pub enum HapCharacteristic {
     /// hearthcam: `Mute` (0x11A, bool, pr+pw+ev) — required by the HAP
     /// `Microphone` service (0x112) for listen-in audio.
     Mute,
+    /// hearthcam: `Active` (0xB0, bool, pr+pw) — optional on
+    /// CameraRTPStreamManagement (0x110) but set by every reference
+    /// implementation (HAP-NodeJS `constructService`), and HAP-NodeJS gates
+    /// stream setup on it (`streamingIsDisabled`). Sent as `true`.
+    Active,
 }
 
 /// Typed value carried by a HAP characteristic update.

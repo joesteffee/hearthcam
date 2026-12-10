@@ -1386,6 +1386,9 @@ fn is_writable(kind: HapCharacteristic) -> bool {
             | HapCharacteristic::SetupEndpoints
             // hearthcam: Microphone Mute (0x11A) is writable per HAP.
             | HapCharacteristic::Mute
+            // hearthcam: camera `Active` (0xB0) is writable (adminOnlyAccess
+            // in HAP-NodeJS); accepted as a logged no-op.
+            | HapCharacteristic::Active
     )
 }
 
@@ -1458,6 +1461,8 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::StreamingStatus => "120",
         // hearthcam: Microphone (0x112) service characteristic.
         HapCharacteristic::Mute => "11A",
+        // hearthcam: optional camera `Active` (0xB0).
+        HapCharacteristic::Active => "B0",
     }
 }
 
