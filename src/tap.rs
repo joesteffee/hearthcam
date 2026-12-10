@@ -17,7 +17,7 @@
 //!
 //! TS demuxing (188-byte packets):
 //! - PID 0 PAT → PMT PID; PMT: `stream_type` 0x1b = H.264 video PID,
-//!   0x0f = AAC audio PID.
+//!   0x24 = HEVC video PID (Reolink main streams), 0x0f = AAC audio PID.
 //! - PES reassembly across TS packets; strip PES headers to get Annex-B
 //!   (video) / raw AAC AUs (audio).
 //! - Classify video NALs with [`crate::rtp`] helpers; `key` = IDR (type 5).
@@ -140,8 +140,8 @@ struct PesBuf {
 ///
 /// Separated from the process plumbing so it can be unit-tested with
 /// synthetic packets (see `tests/media.rs`). Handles:
-/// - PAT (PID 0) → PMT PID; PMT → H.264 video PID (stream_type 0x1b) and
-///   AAC audio PID (stream_type 0x0f). A PAT pointing at a *different* PMT
+/// - PAT (PID 0) → PMT PID; PMT → video PID (stream_type 0x1b for H.264,
+///   0x24 for HEVC) and AAC audio PID (stream_type 0x0f). A PAT pointing at a *different* PMT
 ///   PID resets the demuxer state (re-sync).
 /// - PES reassembly across TS packets (PUSI flush semantics, PES header,
 ///   33-bit 90 kHz PTS → ms). PES payloads carry NO pointer_field — that
@@ -157,6 +157,10 @@ struct PesBuf {
 pub struct TsDemuxer {
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
+    /// True when the PMT declared the video PID as `stream_type` 0x24 (HEVC).
+    /// The tap copies video, so HEVC cameras publish HEVC NALs; the HomeKit
+    /// pump transcodes them and the restream re-tags them (`H265` in SDP).
+    pub video_is_hevc: bool,
     audio_pid: Option<u16>,
     /// Expected next continuity counter per PID (for error logging only).
     cc: HashMap<u16, u8>,
@@ -176,6 +180,7 @@ impl TsDemuxer {
         Self {
             pmt_pid: None,
             video_pid: None,
+            video_is_hevc: false,
             audio_pid: None,
             cc: HashMap::new(),
             pes: HashMap::new(),
@@ -280,11 +285,17 @@ impl TsDemuxer {
             let es_pid = u16::from(t[pos + 1] & 0x1f) << 8 | u16::from(t[pos + 2]);
             let es_info_len = (usize::from(t[pos + 3] & 0x0f) << 8) | usize::from(t[pos + 4]);
             match stream_type {
-                0x1b => {
+                // 0x1b = H.264, 0x24 = HEVC. HEVC cameras (Reolink main
+                // streams) are tapped with `-c:v copy`, so their PMT says
+                // 0x24; only recognising 0x1b silently produced zero video
+                // frames for them, which also starved the HomeKit
+                // H.265→H.264 transcoder.
+                0x1b | 0x24 => {
                     if self.video_pid != Some(es_pid) {
                         self.reset_streams();
                     }
                     self.video_pid = Some(es_pid);
+                    self.video_is_hevc = stream_type == 0x24;
                 }
                 0x0f => self.audio_pid = Some(es_pid),
                 _ => {}
@@ -297,6 +308,7 @@ impl TsDemuxer {
     fn reset_streams(&mut self) {
         self.video_pid = None;
         self.audio_pid = None;
+        self.video_is_hevc = false;
         self.pes.clear();
     }
 

@@ -524,8 +524,25 @@ async fn run_pump(
 ) {
     let mut rx = hub.subscribe();
 
-    // Build the set of camera names we actually expose.
+    // Build the set of camera names we actually expose, and the ONE tier each
+    // is streamed from. Cameras can publish several tiers (a Reolink exposes
+    // `main` + `sub`), and both taps are tagged with the same camera name, so
+    // without this filter the pump would interleave two independent streams
+    // into one HAP session (and feed the HEVC transcoder H.264 `sub` frames).
+    // Prefer `main`; fall back to the first declared tier.
     let exposed: HashSet<String> = cameras.iter().map(|c| c.name.clone()).collect();
+    let mut tier_by_camera: HashMap<String, String> = HashMap::new();
+    for cam in &cameras {
+        let tier = cam
+            .streams
+            .iter()
+            .find(|s| s.tier == "main")
+            .or_else(|| cam.streams.first())
+            .map(|s| s.tier.clone());
+        if let Some(tier) = tier {
+            tier_by_camera.insert(cam.name.clone(), tier);
+        }
+    }
 
     // H.265 cameras get their own transcoder (one ffmpeg process each).
     let h265_cameras: Vec<String> = cameras
@@ -594,6 +611,9 @@ async fn run_pump(
                         if !exposed.contains(cam) {
                             continue;
                         }
+                        if tier_by_camera.get(cam).is_some_and(|t| *t != key.tier) {
+                            continue;
+                        }
                         if transcoders.contains_key(cam.as_str()) {
                             if let Some(t) = transcoders.get_mut(cam.as_str()) {
                                 t.feed(&nal).await;
@@ -621,6 +641,9 @@ async fn run_pump(
                     Ok((key, TapFrame::Audio { aac, pts_ms })) => {
                         let cam = &key.camera;
                         if !exposed.contains(cam) {
+                            continue;
+                        }
+                        if tier_by_camera.get(cam).is_some_and(|t| *t != key.tier) {
                             continue;
                         }
                         let _ = hapcam::send_audio_au(&sessions, cam, &aac, pts_ms);
