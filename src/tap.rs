@@ -54,7 +54,8 @@ pub struct TapHub {
     /// Shared cache of the latest SPS/PPS NAL units per stream key.
     /// New subscribers can request these immediately instead of waiting
     /// for the camera to send them again (which can be 30-60 seconds).
-    config_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<StreamKey, (Vec<u8>, Vec<u8>)>>>,
+    config_cache:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<StreamKey, (Vec<u8>, Vec<u8>)>>>,
 }
 
 impl TapHub {
@@ -63,7 +64,9 @@ impl TapHub {
         let (tx, _rx) = tokio::sync::broadcast::channel(capacity);
         Self {
             tx,
-            config_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            config_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
@@ -80,7 +83,9 @@ impl TapHub {
         if let TapFrame::Video { nal, .. } = &frame {
             if crate::rtp::is_sps(nal) || crate::rtp::is_pps(nal) {
                 if let Ok(mut cache) = self.config_cache.lock() {
-                    let entry = cache.entry(key.clone()).or_insert_with(|| (Vec::new(), Vec::new()));
+                    let entry = cache
+                        .entry(key.clone())
+                        .or_insert_with(|| (Vec::new(), Vec::new()));
                     if crate::rtp::is_sps(nal) {
                         entry.0 = nal.clone();
                     } else {
@@ -325,7 +330,11 @@ impl TsDemuxer {
         }
 
         if entry.buf.len() > MAX_PES_BYTES {
-            tracing::warn!(pid, len = entry.buf.len(), "ts: PES buffer overflow — dropping");
+            tracing::warn!(
+                pid,
+                len = entry.buf.len(),
+                "ts: PES buffer overflow — dropping"
+            );
             entry.buf.clear();
             entry.header_len = 0;
             entry.required = 0;
@@ -333,10 +342,7 @@ impl TsDemuxer {
         }
 
         // Complete when we have the declared PES packet length.
-        if entry.header_len != 0
-            && entry.required != 0
-            && entry.buf.len() >= entry.required
-        {
+        if entry.header_len != 0 && entry.required != 0 && entry.buf.len() >= entry.required {
             Self::flush_pes(pid, entry, self.video_pid == Some(pid), out);
         }
     }
@@ -655,7 +661,10 @@ mod tests {
         let mut rx = hub.subscribe();
         hub.publish(
             StreamKey::new("front", "main"),
-            TapFrame::Audio { aac: vec![1, 2, 3], pts_ms: 42 },
+            TapFrame::Audio {
+                aac: vec![1, 2, 3],
+                pts_ms: 42,
+            },
         );
         let (key, f) = rx.try_recv().expect("frame");
         assert_eq!(key.camera, "front");
@@ -670,7 +679,11 @@ mod tests {
         // Publish with no subscribers must not panic.
         hub.publish(
             StreamKey::new("front", "main"),
-            TapFrame::Video { nal: vec![], key: false, pts_ms: 0 },
+            TapFrame::Video {
+                nal: vec![],
+                key: false,
+                pts_ms: 0,
+            },
         );
     }
 

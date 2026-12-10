@@ -432,10 +432,7 @@ fn rtp_fu_a_fragmentation_and_roundtrip() {
     let payloads = rtp::h264_nal_to_rtp_payloads(&nal, rtp::DEFAULT_MTU);
     assert!(payloads.len() > 1, "must fragment");
     for (i, p) in payloads.iter().enumerate() {
-        assert!(
-            p.len() + 12 <= rtp::DEFAULT_MTU,
-            "fragment {i} exceeds MTU"
-        );
+        assert!(p.len() + 12 <= rtp::DEFAULT_MTU, "fragment {i} exceeds MTU");
         assert_eq!(p[0], (nal[0] & 0xe0) | 28, "FU-A indicator");
         let first = i == 0;
         let last = i + 1 == payloads.len();
@@ -598,7 +595,10 @@ fn restream_rebase_base() {
     let mut base2: Option<u64> = None;
     let b2 = restream::rebase_base(&mut base2, 5_000);
     assert_eq!(b2, 5_000);
-    assert_eq!(hearthcam::homekit::rtp_ts(5_000, b2, restream::VIDEO_CLOCK as u32), 0);
+    assert_eq!(
+        hearthcam::homekit::rtp_ts(5_000, b2, restream::VIDEO_CLOCK as u32),
+        0
+    );
 }
 
 #[test]
@@ -613,9 +613,18 @@ fn rtsp_parse_npt_range() {
     // SMPTE-style Range (ffmpeg live edge uses smpte=; a numeric NPT range
     // must be honoured so the first-PTS rebase anchors near the client's
     // requested point, not the camera's multi-day uptime).
-    assert_eq!(restream::parse_npt_range_ms("smpte=00:00:01.000-"), Some(1_000));
-    assert_eq!(restream::parse_npt_range_ms("smpte=00:01:30.500-"), Some(90_500));
-    assert_eq!(restream::parse_npt_range_ms("smpte=01:02:03-"), Some(3_723_000));
+    assert_eq!(
+        restream::parse_npt_range_ms("smpte=00:00:01.000-"),
+        Some(1_000)
+    );
+    assert_eq!(
+        restream::parse_npt_range_ms("smpte=00:01:30.500-"),
+        Some(90_500)
+    );
+    assert_eq!(
+        restream::parse_npt_range_ms("smpte=01:02:03-"),
+        Some(3_723_000)
+    );
 }
 
 #[test]

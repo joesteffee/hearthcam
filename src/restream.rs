@@ -115,17 +115,14 @@ pub fn parse_request_line(line: &str) -> Option<(String, String, String)> {
 /// Returns `None` when the buffer holds no complete head yet (caller reads
 /// more) or when it is malformed.
 pub fn parse_request_head(buf: &[u8]) -> Option<RequestHead> {
-    let sep = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| {
-            // Tolerate a bare LF-only terminator at buffer end too.
-            if buf.ends_with(b"\n\n") {
-                Some(buf.len() - 1)
-            } else {
-                None
-            }
-        })?;
+    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").or_else(|| {
+        // Tolerate a bare LF-only terminator at buffer end too.
+        if buf.ends_with(b"\n\n") {
+            Some(buf.len() - 1)
+        } else {
+            None
+        }
+    })?;
     let text = std::str::from_utf8(&buf[..sep]).ok()?;
     let mut lines = text.split(['\r', '\n']).filter(|l| !l.is_empty());
     let (method, target, version) = parse_request_line(lines.next()?)?;
@@ -248,7 +245,8 @@ pub fn parse_npt_range_ms(range: &str) -> Option<u64> {
         return None;
     };
     if unit == "npt"
-        && (rest.to_ascii_lowercase().starts_with("now") || rest.to_ascii_lowercase().starts_with("smpte"))
+        && (rest.to_ascii_lowercase().starts_with("now")
+            || rest.to_ascii_lowercase().starts_with("smpte"))
     {
         return None;
     }
@@ -392,7 +390,11 @@ pub async fn run_restream(
     let listener = TcpListener::bind(("0.0.0.0", cfg.port))
         .await
         .with_context(|| format!("restream: binding port {}", cfg.port))?;
-    tracing::info!(port = cfg.port, auth = cfg.token.is_some(), "restream: RTSP server listening");
+    tracing::info!(
+        port = cfg.port,
+        auth = cfg.token.is_some(),
+        "restream: RTSP server listening"
+    );
     // `broadcast::Receiver` is not `Clone`, so fan the shutdown signal out to
     // the per-connection tasks through a watch channel.
     let (sd_tx, mut sd_rx) = watch::channel(false);
@@ -538,8 +540,13 @@ async fn connection_task(
         match method.as_str() {
             "OPTIONS" => {
                 let _ = writer.send(response_bytes(
-                    200, "OK", &cseq,
-                    &[("Public", "DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER".to_string())],
+                    200,
+                    "OK",
+                    &cseq,
+                    &[(
+                        "Public",
+                        "DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER".to_string(),
+                    )],
                     None,
                 ));
             }
@@ -554,7 +561,11 @@ async fn connection_task(
                 if h265 {
                     // Packetizer here is H.264-only; refuse honestly.
                     let _ = writer.send(response_bytes(
-                        415, "Unsupported Media Type", &cseq, &[], None,
+                        415,
+                        "Unsupported Media Type",
+                        &cseq,
+                        &[],
+                        None,
                     ));
                     continue;
                 }
@@ -568,18 +579,32 @@ async fn connection_task(
                 if let Some(sid) = state.session_id {
                     extra.push(("Session", sid.to_string()));
                 }
-                let _ = writer.send(response_bytes(200, "OK", &cseq, &extra, Some(sdp.as_bytes())));
+                let _ = writer.send(response_bytes(
+                    200,
+                    "OK",
+                    &cseq,
+                    &extra,
+                    Some(sdp.as_bytes()),
+                ));
             }
             "SETUP" => {
                 let Some(transport_hdr) = header_get(&req.headers, "transport") else {
                     let _ = writer.send(response_bytes(
-                        461, "Unsupported Transport", &cseq, &[], None,
+                        461,
+                        "Unsupported Transport",
+                        &cseq,
+                        &[],
+                        None,
                     ));
                     continue;
                 };
                 let Some(spec) = parse_transport(transport_hdr) else {
                     let _ = writer.send(response_bytes(
-                        461, "Unsupported Transport", &cseq, &[], None,
+                        461,
+                        "Unsupported Transport",
+                        &cseq,
+                        &[],
+                        None,
                     ));
                     continue;
                 };
@@ -613,7 +638,11 @@ async fn connection_task(
                             Err(e) => {
                                 tracing::warn!(error = %e, "restream: udp bind failed");
                                 let _ = writer.send(response_bytes(
-                                    500, "Internal Server Error", &cseq, &[], None,
+                                    500,
+                                    "Internal Server Error",
+                                    &cseq,
+                                    &[],
+                                    None,
                                 ));
                                 continue;
                             }
@@ -623,7 +652,11 @@ async fn connection_task(
                             Err(e) => {
                                 tracing::warn!(error = %e, "restream: rtcp bind failed");
                                 let _ = writer.send(response_bytes(
-                                    500, "Internal Server Error", &cseq, &[], None,
+                                    500,
+                                    "Internal Server Error",
+                                    &cseq,
+                                    &[],
+                                    None,
                                 ));
                                 continue;
                             }
@@ -642,9 +675,9 @@ async fn connection_task(
                     state.session_id = Some(rand::random::<u32>());
                 }
                 let transport_out = match spec {
-                    TransportSpec::TcpInterleaved { video_ch, audio_ch } => format!(
-                        "RTP/AVP/TCP;unicast;interleaved={video_ch}-{audio_ch}"
-                    ),
+                    TransportSpec::TcpInterleaved { video_ch, audio_ch } => {
+                        format!("RTP/AVP/TCP;unicast;interleaved={video_ch}-{audio_ch}")
+                    }
                     TransportSpec::Udp { .. } => {
                         let (rtp, rtcp) = state.tracks[&track_id]
                             .udp_socks
@@ -657,7 +690,9 @@ async fn connection_task(
                 };
                 let sid = state.session_id.expect("session set");
                 let _ = writer.send(response_bytes(
-                    200, "OK", &cseq,
+                    200,
+                    "OK",
+                    &cseq,
                     &[
                         ("Session", format!("{sid};timeout=60")),
                         ("Transport", transport_out),
@@ -680,17 +715,15 @@ async fn connection_task(
                         },
                     );
                 }
-                let start_ms = header_get(&req.headers, "range")
-                    .and_then(parse_npt_range_ms);
+                let start_ms = header_get(&req.headers, "range").and_then(parse_npt_range_ms);
                 // Start the frame pump once.
                 if state.cancel_tx.is_none() {
                     let Some(key) = state.stream_key.clone() else {
                         // No DESCRIBE on this connection (lenient PLAY):
                         // can't filter — refuse instead of interleaving
                         // every camera's frames into one session.
-                        let _ = writer.send(response_bytes(
-                            454, "Session Not Found", &cseq, &[], None,
-                        ));
+                        let _ =
+                            writer.send(response_bytes(454, "Session Not Found", &cseq, &[], None));
                         continue;
                     };
                     let (ctx, crx) = watch::channel(false);
@@ -712,7 +745,9 @@ async fn connection_task(
                             audio_ch: audio_track
                                 .as_ref()
                                 .and_then(|t| match t.transport {
-                                    TransportSpec::TcpInterleaved { audio_ch, .. } => Some(audio_ch),
+                                    TransportSpec::TcpInterleaved { audio_ch, .. } => {
+                                        Some(audio_ch)
+                                    }
                                     _ => None,
                                 })
                                 .unwrap_or(audio_ch),
@@ -728,7 +763,8 @@ async fn connection_task(
                             // Move the sockets out of the stored track so the
                             // pump owns them; `take` leaves an empty Option
                             // behind, satisfying the borrow checker.
-                            let (rtp, _rtcp) = state.tracks
+                            let (rtp, _rtcp) = state
+                                .tracks
                                 .get_mut(&0)
                                 .and_then(|t| t.udp_socks.take())
                                 .expect("udp sockets set at SETUP");
@@ -743,7 +779,13 @@ async fn connection_task(
                         },
                     };
                     tokio::spawn(pump_task(
-                        rx, key, writer.clone(), pump_transport, start_ms, crx, hub.clone(),
+                        rx,
+                        key,
+                        writer.clone(),
+                        pump_transport,
+                        start_ms,
+                        crx,
+                        hub.clone(),
                     ));
                 }
                 let sid = state.session_id.expect("session set");
@@ -786,7 +828,11 @@ fn resolve_stream<'a>(
     let base = match path.rsplit_once("trackID=") {
         Some((prefix, _)) => {
             let trimmed = prefix.trim_end_matches('/');
-            if trimmed.is_empty() { "/" } else { trimmed }
+            if trimmed.is_empty() {
+                "/"
+            } else {
+                trimmed
+            }
         }
         None => path,
     };
@@ -802,9 +848,7 @@ fn resolve_stream<'a>(
 }
 
 /// Read one request head (plus discard its body if any) from the socket.
-async fn read_request(
-    rd: &mut (impl AsyncRead + Unpin),
-) -> anyhow::Result<Option<RequestHead>> {
+async fn read_request(rd: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Option<RequestHead>> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let req = loop {
@@ -841,8 +885,7 @@ async fn read_request(
 /// Discard a request body if `Content-Length` says there is one (no-op when
 /// `read_request` already consumed it — kept for clarity at call sites).
 async fn discard_body(rd: &mut (impl AsyncRead + Unpin), req: &RequestHead) {
-    let Some(cl) = header_get(&req.headers, "content-length")
-        .and_then(|v| v.parse::<usize>().ok())
+    let Some(cl) = header_get(&req.headers, "content-length").and_then(|v| v.parse::<usize>().ok())
     else {
         return;
     };
@@ -874,7 +917,10 @@ async fn discard_body(rd: &mut (impl AsyncRead + Unpin), req: &RequestHead) {
 
 /// Transport the pump writes RTP to.
 enum PumpTransport {
-    Tcp { video_ch: u16, audio_ch: u16 },
+    Tcp {
+        video_ch: u16,
+        audio_ch: u16,
+    },
     Udp {
         rtp: tokio::net::UdpSocket,
         client: SocketAddr,
@@ -1009,7 +1055,13 @@ async fn pump_task(
                     if let Some(sps) = &cached_sps {
                         for payload in rtp::h264_nal_to_rtp_payloads(sps, DEFAULT_MTU) {
                             seq_v = seq_v.wrapping_add(1);
-                            let hdr = rtp::rtp_header(PT_VIDEO, false, crate::homekit::rtp_ts(pts_ms, base_ms, VIDEO_CLOCK as u32), ssrc_v, seq_v);
+                            let hdr = rtp::rtp_header(
+                                PT_VIDEO,
+                                false,
+                                crate::homekit::rtp_ts(pts_ms, base_ms, VIDEO_CLOCK as u32),
+                                ssrc_v,
+                                seq_v,
+                            );
                             let mut pkt = Vec::with_capacity(12 + payload.len());
                             pkt.extend_from_slice(&hdr);
                             pkt.extend_from_slice(&payload);
@@ -1019,7 +1071,13 @@ async fn pump_task(
                     if let Some(pps) = &cached_pps {
                         for payload in rtp::h264_nal_to_rtp_payloads(pps, DEFAULT_MTU) {
                             seq_v = seq_v.wrapping_add(1);
-                            let hdr = rtp::rtp_header(PT_VIDEO, false, crate::homekit::rtp_ts(pts_ms, base_ms, VIDEO_CLOCK as u32), ssrc_v, seq_v);
+                            let hdr = rtp::rtp_header(
+                                PT_VIDEO,
+                                false,
+                                crate::homekit::rtp_ts(pts_ms, base_ms, VIDEO_CLOCK as u32),
+                                ssrc_v,
+                                seq_v,
+                            );
                             let mut pkt = Vec::with_capacity(12 + payload.len());
                             pkt.extend_from_slice(&hdr);
                             pkt.extend_from_slice(&payload);
@@ -1069,7 +1127,10 @@ async fn pump_task(
                 // (tap AUs are ~200 B at 32 kbps; the 13-bit field caps at
                 // 8191).
                 if aac.len() > 0x1FFF {
-                    tracing::warn!(bytes = aac.len(), "restream: AAC AU too large for RFC 3640 13-bit size; dropping");
+                    tracing::warn!(
+                        bytes = aac.len(),
+                        "restream: AAC AU too large for RFC 3640 13-bit size; dropping"
+                    );
                     continue;
                 }
                 let payload = crate::homekit::aac_au_to_rtp_payload(&aac);

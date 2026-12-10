@@ -123,7 +123,8 @@ fn map_row(row: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     })
 }
 
-const SELECT_COLS: &str = "SELECT id, camera, tier, path, start_ms, end_ms, bytes, created_ms FROM segments";
+const SELECT_COLS: &str =
+    "SELECT id, camera, tier, path, start_ms, end_ms, bytes, created_ms FROM segments";
 
 impl Db {
     /// Open (creating if needed) the DB at `path`; applies schema + pragmas.
@@ -178,7 +179,10 @@ impl Db {
              ORDER BY start_ms"
         ))?;
         let rows = stmt
-            .query_map(rusqlite::params![camera, tier, from_ms as i64, to_ms as i64], map_row)?
+            .query_map(
+                rusqlite::params![camera, tier, from_ms as i64, to_ms as i64],
+                map_row,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -200,9 +204,7 @@ impl Db {
     /// watermark governor. `limit` bounds the result.
     pub fn oldest_first(&self, limit: usize) -> Result<Vec<SegmentRow>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
-            "{SELECT_COLS} ORDER BY end_ms, id LIMIT ?1"
-        ))?;
+        let mut stmt = conn.prepare(&format!("{SELECT_COLS} ORDER BY end_ms, id LIMIT ?1"))?;
         let rows = stmt
             .query_map(rusqlite::params![limit as i64], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -309,10 +311,14 @@ mod tests {
             end_ms: end,
             bytes,
         };
-        db.insert_segment(&mk("a", "main", 1_000, 2_000, 10)).unwrap();
-        db.insert_segment(&mk("a", "main", 3_000, 4_000, 20)).unwrap();
-        db.insert_segment(&mk("a", "sub", 2_000, 5_000, 30)).unwrap();
-        db.insert_segment(&mk("b", "main", 4_000, 6_000, 40)).unwrap();
+        db.insert_segment(&mk("a", "main", 1_000, 2_000, 10))
+            .unwrap();
+        db.insert_segment(&mk("a", "main", 3_000, 4_000, 20))
+            .unwrap();
+        db.insert_segment(&mk("a", "sub", 2_000, 5_000, 30))
+            .unwrap();
+        db.insert_segment(&mk("b", "main", 4_000, 6_000, 40))
+            .unwrap();
 
         // overlap [2000, 4000]: a/main 1000-2000 (touches), 3000-4000; a/sub; not b (4000-6000 touches at 4000 → included)
         let ov = db.segments_between("a", "main", 2_000, 4_000).unwrap();
@@ -321,7 +327,10 @@ mod tests {
         assert_eq!(ov[1].start_ms, 3_000);
 
         let ended = db.all_segments_ending_before(4_000).unwrap();
-        assert_eq!(ended.iter().map(|r| r.end_ms).collect::<Vec<_>>(), vec![2_000, 4_000]);
+        assert_eq!(
+            ended.iter().map(|r| r.end_ms).collect::<Vec<_>>(),
+            vec![2_000, 4_000]
+        );
 
         let oldest = db.oldest_first(3).unwrap();
         assert_eq!(oldest.len(), 3);

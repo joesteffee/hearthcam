@@ -263,9 +263,10 @@ fn load_or_create_session_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
     if path.is_file() {
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let len = bytes.len();
-        let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-            anyhow::anyhow!("{} has {} bytes, expected 32", path.display(), len)
-        })?;
+        let key: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("{} has {} bytes, expected 32", path.display(), len))?;
         return Ok(key);
     }
     let key = random_session_key();
@@ -275,8 +276,8 @@ fn load_or_create_session_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
 
 fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::File::create(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut f =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     f.write_all(contents)?;
     f.flush()?;
     #[cfg(unix)]
@@ -421,11 +422,7 @@ async fn require_api_auth(
 /// SameSite=Lax). Non-POST requests pass through untouched.
 async fn csrf_guard(req: Request, next: middleware::Next) -> Response {
     if req.method() == axum::http::Method::POST {
-        let ok = req
-            .headers()
-            .get(CSRF_HEADER)
-            .and_then(|v| v.to_str().ok())
-            == Some(CSRF_VALUE);
+        let ok = req.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok()) == Some(CSRF_VALUE);
         if !ok {
             return (
                 StatusCode::FORBIDDEN,
@@ -448,9 +445,8 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
 }
 
 fn set_cookie(res: &mut Response, value: &str, max_age_secs: u64) {
-    let cookie = format!(
-        "{SESSION_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
-    );
+    let cookie =
+        format!("{SESSION_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}");
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         res.headers_mut().insert(header::SET_COOKIE, hv);
     }
@@ -466,7 +462,11 @@ async fn login_submit(State(state): State<AppState>, body: axum::body::Body) -> 
         (Some(pw), Some(phc)) if verify_admin_password(&pw, phc) => {
             let expiry_ms = now_ms() + SESSION_MAX_AGE_SECS * 1000;
             let mut res = Redirect::to("/").into_response();
-            set_cookie(&mut res, &make_session_cookie(&state.session_secret, expiry_ms), SESSION_MAX_AGE_SECS);
+            set_cookie(
+                &mut res,
+                &make_session_cookie(&state.session_secret, expiry_ms),
+                SESSION_MAX_AGE_SECS,
+            );
             res
         }
         (Some(_), Some(_)) => error_response(StatusCode::UNAUTHORIZED, "invalid credentials"),
@@ -534,26 +534,42 @@ async fn logout() -> Response {
 }
 
 async fn js_asset() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], APP_JS).into_response()
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        APP_JS,
+    )
+        .into_response()
 }
 
 async fn css_asset() -> Response {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE_CSS).into_response()
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
+        .into_response()
 }
 
 // ------------------------------------------------------------------ segments
 
 fn stream_exists(state: &AppState, cam: &str, tier: &str) -> bool {
-    state.cfg.cameras.iter().any(|c| {
-        c.name == cam && c.streams.iter().any(|s| s.tier == tier)
-    })
+    state
+        .cfg
+        .cameras
+        .iter()
+        .any(|c| c.name == cam && c.streams.iter().any(|s| s.tier == tier))
 }
 
 /// `GET /segments/{cam}/{tier}/{file}` — segment bytes from recordings.root.
 /// Defense in depth: component validation (`rel_components`), extension
 /// allowlist, config membership check, then canonicalize BOTH sides and
 /// prefix-check the joined target.
-async fn segment_file(State(state): State<AppState>, axum::extract::Path(rel): axum::extract::Path<String>) -> Response {
+async fn segment_file(
+    State(state): State<AppState>,
+    axum::extract::Path(rel): axum::extract::Path<String>,
+) -> Response {
     let (cam, tier, file_comps) = match rel_components(&rel) {
         Some(c) => c,
         None => return error_response(StatusCode::NOT_FOUND, "not found"),
@@ -568,13 +584,11 @@ async fn segment_file(State(state): State<AppState>, axum::extract::Path(rel): a
     for c in &file_comps {
         target = target.join(c);
     }
-    let (canonical_root, canonical_target) = match (
-        std::fs::canonicalize(root),
-        std::fs::canonicalize(&target),
-    ) {
-        (Ok(r), Ok(t)) => (r, t),
-        _ => return error_response(StatusCode::NOT_FOUND, "not found"),
-    };
+    let (canonical_root, canonical_target) =
+        match (std::fs::canonicalize(root), std::fs::canonicalize(&target)) {
+            (Ok(r), Ok(t)) => (r, t),
+            _ => return error_response(StatusCode::NOT_FOUND, "not found"),
+        };
     if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
         return error_response(StatusCode::NOT_FOUND, "not found");
     }
@@ -724,7 +738,10 @@ async fn api_download(
     // so a download never concatenates segments that only touch the window
     // edge and contribute no frames.
     let rows = match state.db.segments_between(&cam, &tier, from, to) {
-        Ok(r) => r.into_iter().filter(|r| overlaps_window(r, from, to)).collect::<Vec<_>>(),
+        Ok(r) => r
+            .into_iter()
+            .filter(|r| overlaps_window(r, from, to))
+            .collect::<Vec<_>>(),
         Err(e) => {
             tracing::error!(error = %e, "download segments_between");
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "db error");
@@ -804,7 +821,15 @@ async fn spawn_remux(state: &AppState, paths: &[PathBuf]) -> Option<axum::body::
             "-i",
         ])
         .arg(&list_path)
-        .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4", "pipe:1"])
+        .args([
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn();
@@ -907,7 +932,11 @@ struct DiskUsage {
 }
 
 fn disk_usage(root: &Path) -> Option<DiskUsage> {
-    let out = std::process::Command::new("df").arg("-kP").arg(root).output().ok()?;
+    let out = std::process::Command::new("df")
+        .arg("-kP")
+        .arg(root)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1001,14 +1030,24 @@ mod tests {
         assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
 
         // Valid before expiry, rejected at/after expiry.
-        assert_eq!(verify_session_cookie(&secret, &value, expiry - 1), Some(expiry));
+        assert_eq!(
+            verify_session_cookie(&secret, &value, expiry - 1),
+            Some(expiry)
+        );
         assert_eq!(verify_session_cookie(&secret, &value, expiry), None);
         assert_eq!(verify_session_cookie(&secret, &value, expiry + 1), None);
 
         // Tampered signature / wrong secret / malformed → None.
         let mut bad = value.clone();
         let last = bad.len() - 1;
-        bad.replace_range(last..last + 1, if bad.as_bytes()[last] == b'a' { "b" } else { "a" });
+        bad.replace_range(
+            last..last + 1,
+            if bad.as_bytes()[last] == b'a' {
+                "b"
+            } else {
+                "a"
+            },
+        );
         assert_eq!(verify_session_cookie(&secret, &bad, 0), None);
         assert_eq!(verify_session_cookie(&[8u8; 32], &value, 0), None);
         assert_eq!(verify_session_cookie(&secret, "nodothere", 0), None);
@@ -1096,6 +1135,8 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 64);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 }

@@ -57,7 +57,9 @@ fn now_ms() -> u64 {
 }
 
 fn sys_to_ms(t: std::time::SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -88,18 +90,29 @@ extern "C" {
 
 /// `(used_bytes, total_bytes)` of the filesystem holding `root`.
 pub fn volume_usage(root: &Path) -> Result<(u64, u64)> {
-    let cpath = CString::new(root.as_os_str().as_bytes())
-        .context("root path contains a NUL byte")?;
+    let cpath =
+        CString::new(root.as_os_str().as_bytes()).context("root path contains a NUL byte")?;
     let mut buf: StatVfs = StatVfs::default();
     // SAFETY: cpath points to a valid NUL-terminated C string; buf points to
     // a valid StatVfs the callee may fill.
     let rc = unsafe { statvfs(cpath.as_ptr(), &mut buf) };
     if rc != 0 {
-        anyhow::bail!("statvfs({}) failed: {}", root.display(), std::io::Error::last_os_error());
+        anyhow::bail!(
+            "statvfs({}) failed: {}",
+            root.display(),
+            std::io::Error::last_os_error()
+        );
     }
-    let frsize = if buf.f_frsize > 0 { buf.f_frsize } else { buf.f_bsize };
+    let frsize = if buf.f_frsize > 0 {
+        buf.f_frsize
+    } else {
+        buf.f_bsize
+    };
     let total = buf.f_blocks.saturating_mul(frsize);
-    let used = buf.f_blocks.saturating_sub(buf.f_bfree).saturating_mul(frsize);
+    let used = buf
+        .f_blocks
+        .saturating_sub(buf.f_bfree)
+        .saturating_mul(frsize);
     Ok((used, total))
 }
 
@@ -150,7 +163,12 @@ pub fn plan_deletions(
     if usage_frac > high {
         let expired_set: HashSet<i64> = expired.iter().copied().collect();
         let mut ids = expired;
-        ids.extend(by_age.iter().map(|s| s.0).filter(|id| !expired_set.contains(id)));
+        ids.extend(
+            by_age
+                .iter()
+                .map(|s| s.0)
+                .filter(|id| !expired_set.contains(id)),
+        );
         return ids; // expired first, then everything oldest-first
     }
 
@@ -214,7 +232,10 @@ async fn run_pass(
         .collect();
 
     let (usage_frac, hard) = match volume_usage(root) {
-        Ok((used, total)) if total > 0 => (used as f64 / total as f64, used as f64 / total as f64 > HARD_FLOOR),
+        Ok((used, total)) if total > 0 => (
+            used as f64 / total as f64,
+            used as f64 / total as f64 > HARD_FLOOR,
+        ),
         Ok(_) => (0.0, false),
         Err(e) => {
             tracing::warn!("retention: statvfs failed: {e}; skipping watermark pass this tick");
@@ -273,7 +294,12 @@ async fn run_pass(
         }
     }
     if deleted > 0 || missing > 0 {
-        tracing::info!(deleted, missing, freed_bytes = freed, "retention: pass done");
+        tracing::info!(
+            deleted,
+            missing,
+            freed_bytes = freed,
+            "retention: pass done"
+        );
     }
     sweep_orphans(db, root).await
 }
@@ -330,7 +356,9 @@ async fn sweep_orphans(db: &Db, root: &Path) -> Result<()> {
                         freed += meta.len();
                         tracing::info!(file = %path.display(), "retention: removed orphan file");
                     }
-                    Err(e) => tracing::warn!(file = %path.display(), "retention: orphan unlink failed: {e}"),
+                    Err(e) => {
+                        tracing::warn!(file = %path.display(), "retention: orphan unlink failed: {e}")
+                    }
                 }
             }
         }
@@ -371,34 +399,46 @@ mod tests {
 
     #[test]
     fn hard_floor_ignores_max_age() {
-        let segs = vec![seg(1, "cam", "main", NOW - 10), seg(2, "cam", "main", NOW - 5)];
+        let segs = vec![
+            seg(1, "cam", "main", NOW - 10),
+            seg(2, "cam", "main", NOW - 5),
+        ];
         let m = ages(&[]);
         // Below hard floor: nothing expired, no watermark → no-op.
         assert!(plan_deletions(&segs, &m, NOW, 0.5, 0.92, 0.85, 0.99).is_empty());
         // Above hard floor: everything, oldest-first, regardless of max_age.
-        assert_eq!(plan_deletions(&segs, &m, NOW, 0.995, 0.92, 0.85, 0.99), vec![1, 2]);
+        assert_eq!(
+            plan_deletions(&segs, &m, NOW, 0.995, 0.92, 0.85, 0.99),
+            vec![1, 2]
+        );
     }
 
     #[test]
     fn no_op_below_high() {
         let segs = vec![seg(1, "cam", "main", NOW - 100_000)];
         let m = ages(&[("cam", "main", 1000)]); // segment is way past max_age
-        // usage below high → but expiry still applies... use a fresh segment:
+                                                // usage below high → but expiry still applies... use a fresh segment:
         let fresh = vec![seg(1, "cam", "main", NOW - 1)];
         assert!(plan_deletions(&fresh, &m, NOW, 0.5, 0.92, 0.85, 0.99).is_empty());
         // Expired segment still expires below high watermark.
-        assert_eq!(plan_deletions(&segs, &m, NOW, 0.5, 0.92, 0.85, 0.99), vec![1]);
+        assert_eq!(
+            plan_deletions(&segs, &m, NOW, 0.5, 0.92, 0.85, 0.99),
+            vec![1]
+        );
     }
 
     #[test]
     fn expiry_only() {
         let segs = vec![
-            seg(1, "cam", "main", NOW - 5000), // expired (age 1000)
-            seg(2, "cam", "main", NOW - 500),  // fresh
+            seg(1, "cam", "main", NOW - 5000),  // expired (age 1000)
+            seg(2, "cam", "main", NOW - 500),   // fresh
             seg(3, "other", "sub", NOW - 9000), // no max_age entry → never expires
         ];
         let m = ages(&[("cam", "main", 1000)]);
-        assert_eq!(plan_deletions(&segs, &m, NOW, 0.5, 0.92, 0.85, 0.99), vec![1]);
+        assert_eq!(
+            plan_deletions(&segs, &m, NOW, 0.5, 0.92, 0.85, 0.99),
+            vec![1]
+        );
     }
 
     #[test]
@@ -432,15 +472,24 @@ mod tests {
         let segs = vec![seg(1, "cam", "main", NOW)];
         let m = ages(&[("cam", "main", 10)]);
         // usage exactly == high → NOT above → no watermark deletion.
-        assert_eq!(plan_deletions(&segs, &m, NOW, 0.92, 0.92, 0.85, 0.99).len(), 0);
+        assert_eq!(
+            plan_deletions(&segs, &m, NOW, 0.92, 0.92, 0.85, 0.99).len(),
+            0
+        );
         // usage exactly == hard floor → not above → no hard-floor deletion
         // (high = 1.0 so the watermark branch cannot mask this bound either).
-        assert_eq!(plan_deletions(&segs, &m, NOW, 0.99, 1.0, 0.85, 0.99).len(), 0);
+        assert_eq!(
+            plan_deletions(&segs, &m, NOW, 0.99, 1.0, 0.85, 0.99).len(),
+            0
+        );
         // end_ms exactly == cutoff (now - age) is NOT expired (strict <).
         let cut = vec![seg(7, "cam", "main", NOW - 10)];
         assert!(plan_deletions(&cut, &m, NOW, 0.5, 0.92, 0.85, 0.99).is_empty());
         let over = vec![seg(7, "cam", "main", NOW - 11)];
-        assert_eq!(plan_deletions(&over, &m, NOW, 0.5, 0.92, 0.85, 0.99), vec![7]);
+        assert_eq!(
+            plan_deletions(&over, &m, NOW, 0.5, 0.92, 0.85, 0.99),
+            vec![7]
+        );
     }
 
     #[test]

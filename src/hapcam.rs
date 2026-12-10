@@ -29,15 +29,15 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
+use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use homecore::entity::EntityId;
 use homecore_hap::bridge::HapService;
 use homecore_hap::camera::{
-    self, AudioCodecConfiguration, CRYPTO_AES_CM_128_HMAC_SHA1_80, SESSION_COMMAND_END,
-    SESSION_COMMAND_RECONFIGURE, SESSION_COMMAND_RESUME, SESSION_COMMAND_START,
-    SESSION_COMMAND_SUSPEND, SelectedRtpStream, SetupEndpointsRequest,
+    self, AudioCodecConfiguration, SelectedRtpStream, SetupEndpointsRequest,
+    CRYPTO_AES_CM_128_HMAC_SHA1_80, SESSION_COMMAND_END, SESSION_COMMAND_RECONFIGURE,
+    SESSION_COMMAND_RESUME, SESSION_COMMAND_START, SESSION_COMMAND_SUSPEND,
     STREAMING_STATUS_AVAILABLE, STREAMING_STATUS_IN_USE, STREAMING_STATUS_UNAVAILABLE,
     VIDEO_CODEC_H264,
 };
@@ -79,11 +79,7 @@ pub const MAX_AU_NALS: usize = 64;
 /// Apply `homekit.only`: when set, keep only the camera with that exact name.
 pub fn select_cameras(cameras: &[CameraConfig], only: Option<&str>) -> Vec<CameraConfig> {
     match only {
-        Some(name) => cameras
-            .iter()
-            .filter(|c| c.name == name)
-            .cloned()
-            .collect(),
+        Some(name) => cameras.iter().filter(|c| c.name == name).cloned().collect(),
         None => cameras.to_vec(),
     }
 }
@@ -172,9 +168,7 @@ pub fn camera_service(_camera: &CameraConfig) -> HapService {
             ),
             (
                 HapCharacteristic::StreamingStatus,
-                HapCharacteristicValue::Raw(encode_streaming_status(
-                    STREAMING_STATUS_AVAILABLE,
-                )),
+                HapCharacteristicValue::Raw(encode_streaming_status(STREAMING_STATUS_AVAILABLE)),
             ),
         ],
     }
@@ -366,7 +360,12 @@ pub fn service_camera_map(services: &[HapService], cameras: &[CameraConfig]) -> 
     let mut next = 0usize;
     for service in services {
         if service.kind == HapAccessoryType::Camera {
-            map.push(cameras.get(next).map(|c| c.name.clone()).unwrap_or_default());
+            map.push(
+                cameras
+                    .get(next)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default(),
+            );
             next += 1;
         } else {
             map.push(String::new());
@@ -412,11 +411,10 @@ impl HapCamSink {
     }
 
     fn decode_write(value: &serde_json::Value) -> Result<Vec<u8>, HapError> {
-        let s = value
-            .as_str()
-            .ok_or_else(|| HapError::Protocol("camera write: value is not a base64 string".into()))?;
-        B64
-            .decode(s)
+        let s = value.as_str().ok_or_else(|| {
+            HapError::Protocol("camera write: value is not a base64 string".into())
+        })?;
+        B64.decode(s)
             .map_err(|e| HapError::Protocol(format!("camera write: bad base64: {e}")))
     }
 
@@ -434,9 +432,10 @@ impl HapCamSink {
                 req.address.crypto_suite
             )));
         }
-        let ctrl_ip = req.address.ip.parse::<IpAddr>().map_err(|e| {
-            HapError::Protocol(format!("SetupEndpoints: bad controller IP: {e}"))
-        })?;
+        let ctrl_ip =
+            req.address.ip.parse::<IpAddr>().map_err(|e| {
+                HapError::Protocol(format!("SetupEndpoints: bad controller IP: {e}"))
+            })?;
         let video_addr = SocketAddr::new(ctrl_ip, req.address.video_rtp_port);
         let audio_addr = if req.address.audio_rtp_port > 0 {
             Some(SocketAddr::new(ctrl_ip, req.address.audio_rtp_port))
@@ -530,63 +529,63 @@ impl HapCamSink {
                 debug!(session = %session_id, "stream ended");
                 false
             } else {
-            match st.sessions.get_mut(&session_id) {
-                None => {
-                    warn!(session = %session_id, command, "0x117 write for unknown session");
-                    return Ok(());
-                }
-                Some(sess) => {
-                    match command {
-                        SESSION_COMMAND_START => {
-                            if let Some(v) = &sel.video {
-                                if let Some(p) = v.rtp_params.first() {
-                                    sess.video_pt = p.payload_type;
-                                    if p.max_mtu > 0 {
-                                        sess.max_mtu = p.max_mtu as usize;
-                                    }
-                                }
-                            }
-                            if let Some(a) = &sel.audio {
-                                if let Some(p) = a.rtp_params.first() {
-                                    sess.audio_pt = p.payload_type;
-                                }
-                            }
-                            sess.streaming = true;
-                            sess.last_send = Instant::now();
-                            debug!(session = %session_id, pt = sess.video_pt, apt = sess.audio_pt, mtu = sess.max_mtu, "streaming started");
-                        }
-                        SESSION_COMMAND_SUSPEND => {
-                            sess.streaming = false;
-                            debug!(session = %session_id, "stream suspended");
-                        }
-                        SESSION_COMMAND_RESUME => {
-                            sess.streaming = true;
-                            sess.last_send = Instant::now();
-                            debug!(session = %session_id, "stream resumed");
-                        }
-                        SESSION_COMMAND_RECONFIGURE => {
-                            if let Some(v) = &sel.video {
-                                if let Some(p) = v.rtp_params.first() {
-                                    sess.video_pt = p.payload_type;
-                                    if p.max_mtu > 0 {
-                                        sess.max_mtu = p.max_mtu as usize;
-                                    }
-                                }
-                            }
-                            if let Some(a) = &sel.audio {
-                                if let Some(p) = a.rtp_params.first() {
-                                    sess.audio_pt = p.payload_type;
-                                }
-                            }
-                            debug!(session = %session_id, "stream reconfigured");
-                        }
-                        other => {
-                            warn!(session = %session_id, command = other, "unknown session command");
-                        }
+                match st.sessions.get_mut(&session_id) {
+                    None => {
+                        warn!(session = %session_id, command, "0x117 write for unknown session");
+                        return Ok(());
                     }
-                    sess.streaming
+                    Some(sess) => {
+                        match command {
+                            SESSION_COMMAND_START => {
+                                if let Some(v) = &sel.video {
+                                    if let Some(p) = v.rtp_params.first() {
+                                        sess.video_pt = p.payload_type;
+                                        if p.max_mtu > 0 {
+                                            sess.max_mtu = p.max_mtu as usize;
+                                        }
+                                    }
+                                }
+                                if let Some(a) = &sel.audio {
+                                    if let Some(p) = a.rtp_params.first() {
+                                        sess.audio_pt = p.payload_type;
+                                    }
+                                }
+                                sess.streaming = true;
+                                sess.last_send = Instant::now();
+                                debug!(session = %session_id, pt = sess.video_pt, apt = sess.audio_pt, mtu = sess.max_mtu, "streaming started");
+                            }
+                            SESSION_COMMAND_SUSPEND => {
+                                sess.streaming = false;
+                                debug!(session = %session_id, "stream suspended");
+                            }
+                            SESSION_COMMAND_RESUME => {
+                                sess.streaming = true;
+                                sess.last_send = Instant::now();
+                                debug!(session = %session_id, "stream resumed");
+                            }
+                            SESSION_COMMAND_RECONFIGURE => {
+                                if let Some(v) = &sel.video {
+                                    if let Some(p) = v.rtp_params.first() {
+                                        sess.video_pt = p.payload_type;
+                                        if p.max_mtu > 0 {
+                                            sess.max_mtu = p.max_mtu as usize;
+                                        }
+                                    }
+                                }
+                                if let Some(a) = &sel.audio {
+                                    if let Some(p) = a.rtp_params.first() {
+                                        sess.audio_pt = p.payload_type;
+                                    }
+                                }
+                                debug!(session = %session_id, "stream reconfigured");
+                            }
+                            other => {
+                                warn!(session = %session_id, command = other, "unknown session command");
+                            }
+                        }
+                        sess.streaming
+                    }
                 }
-            }
             }
         };
 
@@ -636,9 +635,7 @@ impl CharacteristicWriteSink for HapCamSink {
 /// True when any exposed camera declares an H.265 stream (needs transcoding
 /// to H.264 before HomeKit can consume it).
 pub fn needs_transcode(cameras: &[CameraConfig]) -> bool {
-    cameras
-        .iter()
-        .any(|c| c.streams.iter().any(|s| s.h265))
+    cameras.iter().any(|c| c.streams.iter().any(|s| s.h265))
 }
 
 /// Send one video access unit (list of bare NALs) to every streaming session
@@ -906,7 +903,13 @@ impl Transcoder {
                     // the buffer already holds a VCL NAL. Paramsets (SPS/PPS,
                     // types 7/8) prepend to the current group, so SPS+PPS+IDR
                     // stay one AU.
-                    if is_vcl && au_has_vcl && tx.send((cam.clone(), std::mem::take(&mut au))).await.is_err() {
+                    if is_vcl
+                        && au_has_vcl
+                        && tx
+                            .send((cam.clone(), std::mem::take(&mut au)))
+                            .await
+                            .is_err()
+                    {
                         return; // pump gone
                     }
                     if is_vcl {
@@ -1001,4 +1004,3 @@ fn split_annexb_with_tail(data: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
     }
     (nals, data[last_end..].to_vec())
 }
-

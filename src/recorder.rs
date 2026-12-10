@@ -90,7 +90,9 @@ fn now_ms() -> u64 {
 }
 
 fn sys_to_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// UTC civil date `(year, month 1-12, day 1-31)` for `ms` millis since the
@@ -152,8 +154,12 @@ fn scan_max_index_opt(dir: &Path) -> Result<Option<u64>> {
     let mut max: Option<u64> = None;
     let entries = std::fs::read_dir(dir).with_context(|| format!("scanning {}", dir.display()))?;
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        let Some(rest) = name.strip_prefix("seg_") else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("seg_") else {
+            continue;
+        };
         let stem = rest.split('.').next().unwrap_or("");
         if stem.len() != 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
             continue;
@@ -169,7 +175,9 @@ fn scan_max_index_opt(dir: &Path) -> Result<Option<u64>> {
 
 /// Remove stale `*.mp4.part` files (crashed-run leftovers) from `dir`.
 fn clean_stale_parts(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.to_string_lossy().ends_with(".mp4.part") {
@@ -294,8 +302,10 @@ async fn record_once(
     clean_stale_parts(&dir);
     // Fresh day dir → first segment is seg_000000; a restart continues after
     // the highest existing index. Scan errors fall back to 0 as before.
-    let start_number =
-        scan_max_index_opt(&dir).ok().flatten().map_or(0, |n| n.saturating_add(1));
+    let start_number = scan_max_index_opt(&dir)
+        .ok()
+        .flatten()
+        .map_or(0, |n| n.saturating_add(1));
 
     let pattern = dir.join("seg_%06d.mp4.part");
     let args = ffmpeg_args(url, segment_secs, start_number, &pattern.to_string_lossy());
@@ -342,7 +352,8 @@ async fn record_once(
 
     // Grace past a segment's expected completion before declaring the run
     // stalled (covers RTSP connect delay and long camera GOPs).
-    let grace = Duration::from_secs(segment_secs.min(3600).saturating_mul(2)).max(Duration::from_secs(20));
+    let grace =
+        Duration::from_secs(segment_secs.min(3600).saturating_mul(2)).max(Duration::from_secs(20));
 
     // Progress tracking for the stall deadline (see the poll loop). Indexing
     // renames closed parts to `.mp4`, so neither the consecutive `.part`
@@ -489,7 +500,19 @@ fn index_trailing(
     while n <= max && n.saturating_sub(start_number) <= 4096 {
         let part = dir.join(part_name(n));
         if part.exists()
-            && !index_segment(db, camera, tier, dir, y, m, d, spawn_ms, segment_secs, n - start_number, n)
+            && !index_segment(
+                db,
+                camera,
+                tier,
+                dir,
+                y,
+                m,
+                d,
+                spawn_ms,
+                segment_secs,
+                n - start_number,
+                n,
+            )
         {
             break;
         }
@@ -522,7 +545,10 @@ fn index_segment(
     }
     let bytes = std::fs::metadata(&fin).map(|md| md.len()).unwrap_or(0);
     let (start_ms, end_ms) = anchor_ms(spawn_ms, arrival, segment_secs);
-    let rel = format!("{camera}/{tier}/{y:04}/{m:02}/{d:02}/{}", final_name(file_index));
+    let rel = format!(
+        "{camera}/{tier}/{y:04}/{m:02}/{d:02}/{}",
+        final_name(file_index)
+    );
     let seg = NewSegment {
         camera: camera.to_string(),
         tier: tier.to_string(),
@@ -614,7 +640,12 @@ mod tests {
 
     #[test]
     fn ffmpeg_args_shape() {
-        let args = ffmpeg_args("rtsp://u:p@h/s", 10, 42, "/r/c/main/2026/12/05/seg_%06d.mp4.part");
+        let args = ffmpeg_args(
+            "rtsp://u:p@h/s",
+            10,
+            42,
+            "/r/c/main/2026/12/05/seg_%06d.mp4.part",
+        );
         let joined = args.join(" ");
         for needle in [
             "-hide_banner",
@@ -635,7 +666,10 @@ mod tests {
             assert!(joined.contains(needle), "missing {needle:?} in {joined}");
         }
         // pattern is the last argument
-        assert_eq!(args.last().unwrap(), "/r/c/main/2026/12/05/seg_%06d.mp4.part");
+        assert_eq!(
+            args.last().unwrap(),
+            "/r/c/main/2026/12/05/seg_%06d.mp4.part"
+        );
     }
 
     #[test]
@@ -643,9 +677,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         std::fs::write(dir.path().join(part_name(0)), b"payload").unwrap();
-        let ok = index_segment(
-            &db, "cam", "main", dir.path(), 2026, 12, 5, 1_000, 10, 0, 0,
-        );
+        let ok = index_segment(&db, "cam", "main", dir.path(), 2026, 12, 5, 1_000, 10, 0, 0);
         assert!(ok);
         assert!(dir.path().join(final_name(0)).exists());
         assert!(!dir.path().join(part_name(0)).exists());

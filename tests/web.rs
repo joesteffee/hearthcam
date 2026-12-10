@@ -89,7 +89,10 @@ async fn get(app: &axum::Router, uri: &str, cookie: Option<&str>) -> axum::respo
     if let Some(c) = cookie {
         builder = builder.header(header::COOKIE, c);
     }
-    app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap()
+    app.clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
 }
 
 async fn post(
@@ -106,11 +109,17 @@ async fn post(
     if let Some(c) = cookie {
         builder = builder.header(header::COOKIE, c);
     }
-    app.clone().oneshot(builder.body(body).unwrap()).await.unwrap()
+    app.clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap()
 }
 
 async fn body_bytes(res: axum::response::Response) -> Vec<u8> {
-    to_bytes(res.into_body(), 8 * 1024 * 1024).await.unwrap().to_vec()
+    to_bytes(res.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec()
 }
 
 /// The `hearthcam_session=<value>` token from a Set-Cookie header.
@@ -125,7 +134,15 @@ fn session_cookie_value(res: &axum::response::Response) -> String {
     raw.split(';').next().unwrap().trim().to_string()
 }
 
-fn seed_segment(db: &Db, cam: &str, tier: &str, path: &str, start_ms: u64, end_ms: u64, bytes: u64) {
+fn seed_segment(
+    db: &Db,
+    cam: &str,
+    tier: &str,
+    path: &str,
+    start_ms: u64,
+    end_ms: u64,
+    bytes: u64,
+) {
     db.insert_segment(&NewSegment {
         camera: cam.into(),
         tier: tier.into(),
@@ -149,21 +166,39 @@ fn cookie_format_round_trip() {
     let (e, sig) = value.split_once('.').expect("dot");
     assert_eq!(e, "1800000000000");
     assert_eq!(sig.len(), 64);
-    assert!(sig.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(sig
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
     // Round-trip before expiry.
-    assert_eq!(web::verify_session_cookie(&secret, &value, expiry - 1), Some(expiry));
+    assert_eq!(
+        web::verify_session_cookie(&secret, &value, expiry - 1),
+        Some(expiry)
+    );
     // Rejected at and after expiry.
     assert_eq!(web::verify_session_cookie(&secret, &value, expiry), None);
-    assert_eq!(web::verify_session_cookie(&secret, &value, expiry + 1), None);
+    assert_eq!(
+        web::verify_session_cookie(&secret, &value, expiry + 1),
+        None
+    );
     // Wrong secret, tampered signature, malformed values.
     assert_eq!(web::verify_session_cookie(&[43u8; 32], &value, 0), None);
     let mut tampered = value.clone();
     let last = tampered.len() - 1;
-    tampered.replace_range(last..last + 1, if tampered.as_bytes()[last] == b'a' { "b" } else { "a" });
+    tampered.replace_range(
+        last..last + 1,
+        if tampered.as_bytes()[last] == b'a' {
+            "b"
+        } else {
+            "a"
+        },
+    );
     assert_eq!(web::verify_session_cookie(&secret, &tampered, 0), None);
     assert_eq!(web::verify_session_cookie(&secret, "no-dot-here", 0), None);
-    assert_eq!(web::verify_session_cookie(&secret, "notanumber.deadbeef", 0), None);
+    assert_eq!(
+        web::verify_session_cookie(&secret, "notanumber.deadbeef", 0),
+        None
+    );
 }
 
 // ---------------------------------------------------------- (a) auth gating
@@ -174,7 +209,10 @@ fn unauthenticated_api_returns_401_json() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, None);
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let res = rt.block_on(get(&app, "/api/cameras", None));
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     let body: serde_json::Value = serde_json::from_slice(&rt.block_on(body_bytes(res))).unwrap();
@@ -187,12 +225,19 @@ fn unauthenticated_pages_redirect_to_login() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, None);
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     for uri in ["/", "/history", "/status"] {
         let res = rt.block_on(get(&app, uri, None));
         assert_eq!(res.status(), StatusCode::SEE_OTHER, "{uri} should redirect");
         assert_eq!(
-            res.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+            res.headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "/login",
             "{uri} should redirect to /login"
         );
@@ -205,7 +250,10 @@ fn login_page_is_served_without_auth() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, None);
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let res = rt.block_on(get(&app, "/login", None));
     assert_eq!(res.status(), StatusCode::OK);
     let body = rt.block_on(body_bytes(res));
@@ -220,7 +268,10 @@ fn login_flow_sets_cookie_and_unlocks_app() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, Some(TEST_PASSWORD));
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         // Wrong password → 401, no cookie.
         let res = post(
@@ -245,7 +296,12 @@ fn login_flow_sets_cookie_and_unlocks_app() {
         .await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/");
-        let set_cookie = res.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        let set_cookie = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(set_cookie.starts_with("hearthcam_session="));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
@@ -296,7 +352,13 @@ fn login_flow_sets_cookie_and_unlocks_app() {
         let res = post(&app, "/logout", Body::empty(), true, Some(&cookie)).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login");
-        assert!(res.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
+        assert!(res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
     });
 }
 
@@ -306,7 +368,10 @@ fn login_accepts_urlencoded_body() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, Some(TEST_PASSWORD));
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let res = rt.block_on(post(
         &app,
         "/login",
@@ -326,7 +391,10 @@ fn post_without_csrf_header_is_403() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, Some(TEST_PASSWORD));
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let res = rt.block_on(post(&app, "/login", Body::from("{}"), false, None));
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
@@ -354,7 +422,10 @@ fn segment_serving_rejects_traversal_and_serves_valid_files() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, Some(TEST_PASSWORD));
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         // Log in to get a session cookie.
         let res = post(
@@ -368,14 +439,29 @@ fn segment_serving_rejects_traversal_and_serves_valid_files() {
         let cookie = session_cookie_value(&res);
 
         // A real segment on disk (recorder layout: <root>/<cam>/<tier>/YYYY/MM/DD/seg.mp4).
-        let seg_dir = dir.path().join("rec").join("front").join("main").join("2026").join("12").join("05");
+        let seg_dir = dir
+            .path()
+            .join("rec")
+            .join("front")
+            .join("main")
+            .join("2026")
+            .join("12")
+            .join("05");
         std::fs::create_dir_all(&seg_dir).unwrap();
         std::fs::write(seg_dir.join("seg_000000.mp4"), b"fake-mp4-bytes").unwrap();
 
         // Valid request → 200 with bytes.
-        let res = get(&app, "/segments/front/main/2026/12/05/seg_000000.mp4", Some(&cookie)).await;
+        let res = get(
+            &app,
+            "/segments/front/main/2026/12/05/seg_000000.mp4",
+            Some(&cookie),
+        )
+        .await;
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
         assert_eq!(res.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
         assert_eq!(&body_bytes(res).await, b"fake-mp4-bytes");
 
@@ -393,7 +479,11 @@ fn segment_serving_rejects_traversal_and_serves_valid_files() {
             "/segments/front/main/",
         ] {
             let res = get(&app, uri, Some(&cookie)).await;
-            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri} must be rejected");
+            assert_eq!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "{uri} must be rejected"
+            );
         }
 
         // Traversal without a session is still gated (redirect, not 404).
@@ -410,7 +500,10 @@ fn expired_session_cookie_is_rejected() {
     let cfg = test_config(dir.path());
     let app = build_router(&cfg, Some(TEST_PASSWORD));
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let secret: [u8; 32] = std::fs::read(dir.path().join("data").join("session.key"))
         .unwrap()
         .try_into()
@@ -457,7 +550,10 @@ fn segments_playlist_and_status_api_shapes() {
     );
     drop(db);
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let res = post(
             &app,
@@ -472,7 +568,11 @@ fn segments_playlist_and_status_api_shapes() {
         // Segment list filtered by [from, to].
         let res = get(
             &app,
-            &format!("/api/cameras/front/main/segments?from={}&to={}", base + 10_000, base + 25_000),
+            &format!(
+                "/api/cameras/front/main/segments?from={}&to={}",
+                base + 10_000,
+                base + 25_000
+            ),
             Some(&cookie),
         )
         .await;
@@ -532,20 +632,37 @@ fn segments_playlist_and_status_api_shapes() {
         // Download: streaming concat with attachment headers.
         let res = get(
             &app,
-            &format!("/api/cameras/front/main/download?from={}&to={}", base, base + 30_000),
+            &format!(
+                "/api/cameras/front/main/download?from={}&to={}",
+                base,
+                base + 30_000
+            ),
             Some(&cookie),
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
-        let disposition = res.headers().get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap();
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
+        let disposition = res
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(disposition.starts_with("attachment; filename=\"front_main_"));
         // No files on disk → concat task errors → empty/aborted body is fine;
         // with real files it would be the raw segment bytes.
         let _ = body_bytes(res).await;
 
         // Download with no matching segments → 404.
-        let res = get(&app, "/api/cameras/front/main/download?from=1&to=2", Some(&cookie)).await;
+        let res = get(
+            &app,
+            "/api/cameras/front/main/download?from=1&to=2",
+            Some(&cookie),
+        )
+        .await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     });
 }

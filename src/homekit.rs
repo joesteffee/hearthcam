@@ -36,12 +36,12 @@ mod hapcam;
 // Re-export the pure helpers + the service factory so integration tests
 // (tests/homekit.rs) can exercise them without network/hardware.
 pub use hapcam::{
-    AUDIO_CLOCK, DEFAULT_AUDIO_PT, DEFAULT_MAX_MTU, DEFAULT_VIDEO_PT, MAX_AU_NALS,
-    MAX_CAMERAS_PER_ACCESSORY, SESSION_TIMEOUT, VIDEO_CLOCK, annexb_split, aac_au_to_rtp_payload,
-    avcc_to_annexb, camera_service, camera_slug, encode_streaming_status, encode_supported_audio,
-    encode_supported_rtp, encode_supported_video, service_camera_map, HapCamSink,
-    microphone_service, needs_transcode, new_shared_sessions, next_free_ts, rtp_ts,
-    select_cameras, select_encoder, transcode_args,
+    aac_au_to_rtp_payload, annexb_split, avcc_to_annexb, camera_service, camera_slug,
+    encode_streaming_status, encode_supported_audio, encode_supported_rtp, encode_supported_video,
+    microphone_service, needs_transcode, new_shared_sessions, next_free_ts, rtp_ts, select_cameras,
+    select_encoder, service_camera_map, transcode_args, HapCamSink, AUDIO_CLOCK, DEFAULT_AUDIO_PT,
+    DEFAULT_MAX_MTU, DEFAULT_VIDEO_PT, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY, SESSION_TIMEOUT,
+    VIDEO_CLOCK,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -50,19 +50,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use homecore::entity::EntityId;
 use homecore_hap::bridge::HapService;
 use homecore_hap::{
-    HapBridge, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsAdvertiser,
-    MdnsSdAdvertiser, NullAdvertiser, PairingStore, PairingStoreProvisioning, start_server,
+    start_server, HapBridge, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsAdvertiser,
+    MdnsSdAdvertiser, NullAdvertiser, PairingStore, PairingStoreProvisioning,
 };
 use tracing::{info, warn};
 
 use crate::config::{CameraConfig, HomekitConfig, TranscodeConfig};
 use crate::tap::TapHub;
-use crate::TapFrame;
 use crate::ShutdownRx;
+use crate::TapFrame;
 
 /// Nominal frame rate used for free-running RTP timestamps on the transcoded
 /// video path (no source PTS available). 30 fps → 3000 ticks at 90 kHz.
@@ -92,15 +92,11 @@ pub async fn run_homekit(
         return Ok(());
     }
     match cfg.mode.as_str() {
-        "single" => {
-            run_single(cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown).await
-        }
+        "single" => run_single(cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown).await,
         "per-camera" => {
             run_per_camera(cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown).await
         }
-        other => bail!(
-            "homekit.mode must be \"single\" or \"per-camera\", got {other:?}"
-        ),
+        other => bail!("homekit.mode must be \"single\" or \"per-camera\", got {other:?}"),
     }
 }
 
@@ -159,8 +155,7 @@ async fn bring_up(
         let paired = store.is_paired().unwrap_or(false);
         info!(
             instance,
-            paired,
-            "HomeKit accessory already provisioned (setup code no longer shown)"
+            paired, "HomeKit accessory already provisioned (setup code no longer shown)"
         );
     }
     let device_id = store
@@ -176,12 +171,7 @@ async fn bring_up(
         .map_err(|e| anyhow!("setup hash: {e}"))?;
 
     let advertiser = build_advertiser(cfg, instance)?;
-    let record = HapServiceRecord::bridge_with_setup_hash(
-        instance,
-        port,
-        &device_id,
-        setup_hash,
-    );
+    let record = HapServiceRecord::bridge_with_setup_hash(instance, port, &device_id, setup_hash);
     let mut bridge = HapBridge::with_advertiser(record, advertiser.clone());
     // hearthcam: standalone IP-camera accessory — the accessory itself is
     // aid 1 (AccessoryInformation + camera service in one aid), not a bridge
@@ -203,7 +193,10 @@ async fn bring_up(
     bridge.service_record.category = 17;
     // Set model to "HOMECORE Camera" so the Home app doesn't show "Bridge".
     bridge.service_record.model = "HOMECORE Camera".into();
-    info!(c_number, "mDNS configuration number set, category 17 (IP Camera), model HOMECORE Camera");
+    info!(
+        c_number,
+        "mDNS configuration number set, category 17 (IP Camera), model HOMECORE Camera"
+    );
 
     let sink = Arc::new(hapcam::HapCamSink::new(
         bridge.clone(),
@@ -272,7 +265,10 @@ async fn run_single(
     ));
     let _ = shutdown.recv().await;
     pump.abort();
-    handle.shutdown().await.map_err(|e| anyhow!("HAP shutdown: {e}"))?;
+    handle
+        .shutdown()
+        .await
+        .map_err(|e| anyhow!("HAP shutdown: {e}"))?;
     info!("homekit single-mode server stopped");
     Ok(())
 }
@@ -294,7 +290,8 @@ async fn run_per_camera(
     for (i, cam) in cameras.iter().enumerate() {
         let slug = hapcam::camera_slug(&cam.name);
         let instance = format!("hearthcam-{slug}");
-        let port = cfg.port
+        let port = cfg
+            .port
             .checked_add(i as u16)
             .ok_or_else(|| anyhow!("homekit port overflow at camera {i}"))?;
         // 0x110 camera service + 0x112 Microphone service (required Mute).
@@ -302,7 +299,9 @@ async fn run_per_camera(
         let handle = bring_up(
             &instance,
             port,
-            data_dir.join("homekit").join(format!("pairings-{slug}.json")),
+            data_dir
+                .join("homekit")
+                .join(format!("pairings-{slug}.json")),
             &format!("hearthcam.{slug}"),
             services,
             vec![cam.clone()],
@@ -350,8 +349,7 @@ async fn run_pump(
     let mut rx = hub.subscribe();
 
     // Build the set of camera names we actually expose.
-    let exposed: HashSet<String> =
-        cameras.iter().map(|c| c.name.clone()).collect();
+    let exposed: HashSet<String> = cameras.iter().map(|c| c.name.clone()).collect();
 
     // H.265 cameras get their own transcoder (one ffmpeg process each).
     let h265_cameras: Vec<String> = cameras
@@ -364,12 +362,16 @@ async fn run_pump(
     // Per-camera transcoders: camera name → Transcoder.
     let mut transcoders: HashMap<String, hapcam::Transcoder> = HashMap::new();
     // Shared channel: all transcoders tag their output with the camera name.
-    let (aux_tx, mut aux_rx) =
-        tokio::sync::mpsc::channel::<(String, Vec<Vec<u8>>)>(64);
+    let (aux_tx, mut aux_rx) = tokio::sync::mpsc::channel::<(String, Vec<Vec<u8>>)>(64);
 
     if needs_tc {
         for cam_name in &h265_cameras {
-            match hapcam::Transcoder::spawn(&ffmpeg_bin, &transcode.engine, cam_name, aux_tx.clone()) {
+            match hapcam::Transcoder::spawn(
+                &ffmpeg_bin,
+                &transcode.engine,
+                cam_name,
+                aux_tx.clone(),
+            ) {
                 Ok(t) => {
                     info!(camera = %cam_name, encoder = %t.encoder, "H.265 transcoder spawned");
                     transcoders.insert(cam_name.clone(), t);

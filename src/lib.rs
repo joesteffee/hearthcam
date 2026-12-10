@@ -15,8 +15,8 @@ pub mod config;
 pub mod db;
 pub mod homekit;
 pub mod recorder;
-pub mod retention;
 pub mod restream;
+pub mod retention;
 pub mod rtp;
 pub mod tap;
 pub mod web;
@@ -33,7 +33,11 @@ use config::{CameraConfig, Config};
 #[derive(Clone, Debug)]
 pub enum TapFrame {
     /// H.264 Annex-B NAL unit (single NAL, no start code).
-    Video { nal: Vec<u8>, key: bool, pts_ms: u64 },
+    Video {
+        nal: Vec<u8>,
+        key: bool,
+        pts_ms: u64,
+    },
     /// Raw AAC access unit (one AU per frame).
     Audio { aac: Vec<u8>, pts_ms: u64 },
 }
@@ -47,7 +51,10 @@ pub struct StreamKey {
 
 impl StreamKey {
     pub fn new(camera: impl Into<String>, tier: impl Into<String>) -> Self {
-        Self { camera: camera.into(), tier: tier.into() }
+        Self {
+            camera: camera.into(),
+            tier: tier.into(),
+        }
     }
 }
 
@@ -72,5 +79,7 @@ pub fn load_config(path: &std::path::Path) -> anyhow::Result<Config> {
 
 /// All camera/stream pairs in config order, flattened.
 pub fn all_streams(cfg: &Config) -> impl Iterator<Item = (&CameraConfig, &config::StreamConfig)> {
-    cfg.cameras.iter().flat_map(|c| c.streams.iter().map(move |s| (c, s)))
+    cfg.cameras
+        .iter()
+        .flat_map(|c| c.streams.iter().map(move |s| (c, s)))
 }

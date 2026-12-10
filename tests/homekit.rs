@@ -7,17 +7,19 @@
 
 use hearthcam::config::{CameraConfig, StreamConfig};
 use hearthcam::homekit::{
-    AUDIO_CLOCK, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY, VIDEO_CLOCK, annexb_split,
-    aac_au_to_rtp_payload, avcc_to_annexb, camera_service, camera_slug, microphone_service,
-    needs_transcode, next_free_ts, rtp_ts, select_cameras, select_encoder, service_camera_map,
-    transcode_args,
+    aac_au_to_rtp_payload, annexb_split, avcc_to_annexb, camera_service, camera_slug,
+    microphone_service, needs_transcode, next_free_ts, rtp_ts, select_cameras, select_encoder,
+    service_camera_map, transcode_args, AUDIO_CLOCK, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY,
+    VIDEO_CLOCK,
 };
 use hearthcam::rtp;
 use homecore_hap::camera::{
-    self, AudioCodecConfiguration, CRYPTO_AES_CM_128_HMAC_SHA1_80, STREAMING_STATUS_AVAILABLE,
-    STREAMING_STATUS_IN_USE, VideoCodecConfiguration, VIDEO_CODEC_H264,
+    self, AudioCodecConfiguration, VideoCodecConfiguration, CRYPTO_AES_CM_128_HMAC_SHA1_80,
+    STREAMING_STATUS_AVAILABLE, STREAMING_STATUS_IN_USE, VIDEO_CODEC_H264,
 };
-use homecore_hap::{HapAccessoryType, HapCharacteristic, HapCharacteristicValue, SrtpSession, SrtpSuite};
+use homecore_hap::{
+    HapAccessoryType, HapCharacteristic, HapCharacteristicValue, SrtpSession, SrtpSuite,
+};
 
 fn cam(name: &str, h265: bool) -> CameraConfig {
     CameraConfig {
@@ -48,9 +50,7 @@ fn avcc_to_annexb_converts_length_prefixed_nals() {
     let annexb = avcc_to_annexb(&avcc);
     assert_eq!(
         annexb,
-        vec![
-            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc, 0xdd
-        ]
+        vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc, 0xdd]
     );
     // Round-trip: splitting the result must recover the original NALs.
     assert_eq!(annexb_split(&annexb), vec![sps, idr]);
@@ -112,7 +112,7 @@ fn aac_au_framing_header_bytes() {
     let pkt = aac_au_to_rtp_payload(&au);
     assert_eq!(pkt.len(), 4 + 320);
     assert_eq!(&pkt[0..2], &[0x00, 0x10]); // AU-headers-length = 16 bits
-    // 13-bit size 320, 3-bit AU-index 0 → 0x0A 0x00
+                                           // 13-bit size 320, 3-bit AU-index 0 → 0x0A 0x00
     assert_eq!(pkt[2], (320usize >> 5) as u8);
     assert_eq!(pkt[3], ((320usize & 0x1F) << 3) as u8);
     assert_eq!(&pkt[4..], &au[..]);
@@ -229,13 +229,12 @@ fn camera_service_has_the_six_stream_management_characteristics() {
             HapCharacteristic::SupportedRTPConfiguration,         // 0x116
             HapCharacteristic::SelectedRTPStreamConfiguration,    // 0x117
             HapCharacteristic::SetupEndpoints,                    // 0x118
-            HapCharacteristic::StreamingStatus,                    // 0x120
+            HapCharacteristic::StreamingStatus,                   // 0x120
         ]
     );
     // Initial values: 0x117/0x118 empty until the controller writes;
     // 0x120 starts AVAILABLE (0).
-    let values: Vec<&HapCharacteristicValue> =
-        svc.characteristics.iter().map(|(_, v)| v).collect();
+    let values: Vec<&HapCharacteristicValue> = svc.characteristics.iter().map(|(_, v)| v).collect();
     assert!(matches!(values[3], HapCharacteristicValue::Raw(v) if v.is_empty()));
     assert!(matches!(values[4], HapCharacteristicValue::Raw(v) if v.is_empty()));
     assert!(matches!(
@@ -249,7 +248,11 @@ fn service_camera_map_skips_interleaved_microphone_services() {
     // The Microphone service (0x112) sits between camera services, so a plain
     // `cameras[service_index]` lookup would mis-route camera 2's
     // SetupEndpoints write to camera 3. This pins the index -> camera map.
-    let cams = vec![cam("front", false), cam("porch", false), cam("garage", false)];
+    let cams = vec![
+        cam("front", false),
+        cam("porch", false),
+        cam("garage", false),
+    ];
     let mut services = Vec::new();
     for cam in &cams {
         services.push(camera_service(cam));
@@ -280,7 +283,10 @@ fn microphone_service_has_one_mute_characteristic() {
 #[test]
 fn fork_uuid_constants_match_hap_spec() {
     // Spec anchors verified against HAP-NodeJS / go2rtc (runbook §Citations).
-    assert_eq!(camera::CHAR_STREAMING_STATUS, "00000120-0000-1000-8000-0026BB765291");
+    assert_eq!(
+        camera::CHAR_STREAMING_STATUS,
+        "00000120-0000-1000-8000-0026BB765291"
+    );
     assert_eq!(camera::CRYPTO_AES_CM_128_HMAC_SHA1_80, 0);
     assert_eq!(VIDEO_CODEC_H264, 0);
     assert_eq!(STREAMING_STATUS_AVAILABLE, 0);
@@ -339,8 +345,16 @@ fn setup_endpoints_response_roundtrips() {
     let key = [0x11; 16];
     let salt = [0x22; 14];
     let blob = camera::encode_setup_endpoints_response(
-        "sess-uuid-1", 0, "10.5.7.5", 51831, 51832, 0xdeadbeef, 0xcafebabe,
-        CRYPTO_AES_CM_128_HMAC_SHA1_80, &key, &salt,
+        "sess-uuid-1",
+        0,
+        "10.5.7.5",
+        51831,
+        51832,
+        0xdeadbeef,
+        0xcafebabe,
+        CRYPTO_AES_CM_128_HMAC_SHA1_80,
+        &key,
+        &salt,
     );
     let (session, vssrc, assrc) = camera::parse_setup_endpoints_response(&blob).expect("parse");
     assert_eq!(session, "sess-uuid-1");

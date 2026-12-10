@@ -102,7 +102,9 @@ pub fn h264_nal_to_rtp_payloads(nal: &[u8], mtu: usize) -> Vec<Vec<u8>> {
 /// payloads in order. Marker-bit placement is the caller's decision; this
 /// returns payloads only.
 pub fn h264_au_to_rtp_payloads(nals: &[Vec<u8>], mtu: usize) -> Vec<Vec<u8>> {
-    nals.iter().flat_map(|nal| h264_nal_to_rtp_payloads(nal, mtu)).collect()
+    nals.iter()
+        .flat_map(|nal| h264_nal_to_rtp_payloads(nal, mtu))
+        .collect()
 }
 
 /// Reassemble an FU-A sequence back into the original NAL (test/debug helper
@@ -192,7 +194,10 @@ mod tests {
         let pps = nal(8, 10);
         let idr = nal(5, 3000);
         let out = h264_au_to_rtp_payloads(&[sps.clone(), pps.clone(), idr.clone()], DEFAULT_MTU);
-        assert_eq!(out.len(), 1 + 1 + h264_nal_to_rtp_payloads(&idr, DEFAULT_MTU).len());
+        assert_eq!(
+            out.len(),
+            1 + 1 + h264_nal_to_rtp_payloads(&idr, DEFAULT_MTU).len()
+        );
         assert_eq!(out[0], sps);
         assert_eq!(out[1], pps);
     }

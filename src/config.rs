@@ -88,7 +88,13 @@ pub struct HomekitConfig {
 
 impl Default for HomekitConfig {
     fn default() -> Self {
-        Self { enabled: true, mode: "single".into(), port: 51830, advertise: true, only: None }
+        Self {
+            enabled: true,
+            mode: "single".into(),
+            port: 51830,
+            advertise: true,
+            only: None,
+        }
     }
 }
 
@@ -105,7 +111,11 @@ pub struct RestreamConfig {
 
 impl Default for RestreamConfig {
     fn default() -> Self {
-        Self { enabled: false, port: 8554, token: None }
+        Self {
+            enabled: false,
+            port: 8554,
+            token: None,
+        }
     }
 }
 
@@ -119,7 +129,9 @@ pub struct TranscodeConfig {
 
 impl Default for TranscodeConfig {
     fn default() -> Self {
-        Self { engine: "auto".into() }
+        Self {
+            engine: "auto".into(),
+        }
     }
 }
 
@@ -152,7 +164,12 @@ pub struct StreamConfig {
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { tier: "main".into(), url: String::new(), h265: false, retention: RetentionConfig::default() }
+        Self {
+            tier: "main".into(),
+            url: String::new(),
+            h265: false,
+            retention: RetentionConfig::default(),
+        }
     }
 }
 
@@ -174,7 +191,9 @@ pub struct RetentionConfig {
 
 impl Default for RetentionConfig {
     fn default() -> Self {
-        Self { max_age: "7d".into() }
+        Self {
+            max_age: "7d".into(),
+        }
     }
 }
 
@@ -182,7 +201,10 @@ impl Default for RetentionConfig {
 pub fn parse_age(s: &str) -> Result<Duration> {
     let s = s.trim();
     let digits_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    anyhow::ensure!(digits_end > 0 && digits_end < s.len(), "bad duration {s:?} (want e.g. 7d)");
+    anyhow::ensure!(
+        digits_end > 0 && digits_end < s.len(),
+        "bad duration {s:?} (want e.g. 7d)"
+    );
     let n: u64 = s[..digits_end].parse().context("bad duration number")?;
     let secs = match &s[digits_end..] {
         "s" => n,
@@ -205,7 +227,11 @@ pub fn load(path: &Path) -> Result<Config> {
 
 fn safe_name(s: &str, what: &str) -> Result<()> {
     anyhow::ensure!(
-        !s.is_empty() && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
         "{what} {s:?} must match [A-Za-z0-9_-]+ (used in filesystem paths and URLs)"
     );
     Ok(())
@@ -218,13 +244,31 @@ impl Config {
         let mut names = HashSet::new();
         for cam in &self.cameras {
             safe_name(&cam.name, "camera name")?;
-            anyhow::ensure!(names.insert(cam.name.clone()), "duplicate camera name {}", cam.name);
-            anyhow::ensure!(!cam.streams.is_empty(), "camera {} has no streams", cam.name);
+            anyhow::ensure!(
+                names.insert(cam.name.clone()),
+                "duplicate camera name {}",
+                cam.name
+            );
+            anyhow::ensure!(
+                !cam.streams.is_empty(),
+                "camera {} has no streams",
+                cam.name
+            );
             let mut tiers = HashSet::new();
             for st in &cam.streams {
                 safe_name(&st.tier, "tier")?;
-                anyhow::ensure!(tiers.insert(st.tier.clone()), "duplicate tier {} on camera {}", st.tier, cam.name);
-                anyhow::ensure!(st.url.starts_with("rtsp://"), "camera {} tier {}: url must start with rtsp://", cam.name, st.tier);
+                anyhow::ensure!(
+                    tiers.insert(st.tier.clone()),
+                    "duplicate tier {} on camera {}",
+                    st.tier,
+                    cam.name
+                );
+                anyhow::ensure!(
+                    st.url.starts_with("rtsp://"),
+                    "camera {} tier {}: url must start with rtsp://",
+                    cam.name,
+                    st.tier
+                );
                 st.retention_age()?;
             }
         }
@@ -244,8 +288,14 @@ impl Config {
                 && self.recordings.high_watermark <= 1.0,
             "recordings watermarks must satisfy 0 < low < high <= 1"
         );
-        anyhow::ensure!(self.recordings.segment_secs >= 1, "recordings.segment_secs must be >= 1");
-        anyhow::ensure!(self.recordings.tick_secs >= 1, "recordings.tick_secs must be >= 1");
+        anyhow::ensure!(
+            self.recordings.segment_secs >= 1,
+            "recordings.segment_secs must be >= 1"
+        );
+        anyhow::ensure!(
+            self.recordings.tick_secs >= 1,
+            "recordings.tick_secs must be >= 1"
+        );
         Ok(())
     }
 }
@@ -281,7 +331,8 @@ mod tests {
         let yaml = "cameras:\n  - name: ../evil\n    streams:\n      - tier: main\n        url: rtsp://x/y\n";
         let cfg: Config = serde_yml::from_str(yaml).unwrap();
         assert!(cfg.validate().is_err());
-        let yaml = "cameras:\n  - name: a\n    streams:\n      - tier: main\n        url: http://x\n";
+        let yaml =
+            "cameras:\n  - name: a\n    streams:\n      - tier: main\n        url: http://x\n";
         let cfg: Config = serde_yml::from_str(yaml).unwrap();
         assert!(cfg.validate().is_err());
         let yaml = "cameras:\n  - name: a\n    streams:\n      - tier: main\n        url: rtsp://x\n      - tier: main\n        url: rtsp://y\n";

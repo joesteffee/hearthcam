@@ -8,7 +8,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "hearthcam", version, about = "Rust NVR + HomeKit camera server")]
+#[command(
+    name = "hearthcam",
+    version,
+    about = "Rust NVR + HomeKit camera server"
+)]
 struct Cli {
     /// Path to hearthcam.yaml
     #[arg(long, default_value = "/etc/hearthcam/hearthcam.yaml")]

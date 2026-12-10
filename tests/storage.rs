@@ -25,7 +25,9 @@ fn stream(tier: &str, max_age: &str) -> StreamConfig {
         tier: tier.to_string(),
         url: format!("rtsp://fake/{tier}"),
         h265: false,
-        retention: RetentionConfig { max_age: max_age.to_string() },
+        retention: RetentionConfig {
+            max_age: max_age.to_string(),
+        },
     }
 }
 
@@ -73,11 +75,23 @@ fn db_insert_rejects_absolute_and_dotdot_paths() {
         end_ms: 1000,
         bytes: 10,
     };
-    for bad in ["/abs/seg.mp4", "cam/../evil.mp4", "../x.mp4", "a/../../b.mp4", ""] {
-        let seg = NewSegment { path: bad.into(), ..seed(&base) };
+    for bad in [
+        "/abs/seg.mp4",
+        "cam/../evil.mp4",
+        "../x.mp4",
+        "a/../../b.mp4",
+        "",
+    ] {
+        let seg = NewSegment {
+            path: bad.into(),
+            ..seed(&base)
+        };
         let err = db.insert_segment(&seg).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("relative") || msg.contains("absolute") || msg.contains(".."), "unexpected error for {bad:?}: {msg}");
+        assert!(
+            msg.contains("relative") || msg.contains("absolute") || msg.contains(".."),
+            "unexpected error for {bad:?}: {msg}"
+        );
     }
     let id = db.insert_segment(&base).unwrap();
     assert!(id > 0);
@@ -118,8 +132,16 @@ fn db_queries_and_delete() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, a1);
     // Tier/camera isolation.
-    assert_eq!(db.segments_between("cam1", "sub", 0, 5000).unwrap().len(), 1);
-    assert_eq!(db.segments_between("cam2", "main", 0, 10_000).unwrap().len(), 1);
+    assert_eq!(
+        db.segments_between("cam1", "sub", 0, 5000).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        db.segments_between("cam2", "main", 0, 10_000)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // oldest_first ordering by end_ms.
     let all = db.oldest_first(10).unwrap();
@@ -157,7 +179,10 @@ fn seg(id: i64, cam: &str, tier: &str, end_ms: u64) -> (i64, String, String, u64
 }
 
 fn ages(pairs: &[(&str, &str, u64)]) -> HashMap<(String, String), u64> {
-    pairs.iter().map(|(c, t, a)| ((c.to_string(), t.to_string()), *a)).collect()
+    pairs
+        .iter()
+        .map(|(c, t, a)| ((c.to_string(), t.to_string()), *a))
+        .collect()
 }
 
 const NOW: u64 = 1_000_000_000_000;
@@ -167,7 +192,10 @@ const LOW: f64 = 0.85;
 #[test]
 fn plan_no_op_below_high() {
     // Fresh segments, moderate usage → nothing to do.
-    let segs = vec![seg(1, "cam", "main", NOW - 100), seg(2, "cam", "main", NOW - 50)];
+    let segs = vec![
+        seg(1, "cam", "main", NOW - 100),
+        seg(2, "cam", "main", NOW - 50),
+    ];
     let m = ages(&[("cam", "main", 3_600_000)]);
     assert!(plan_deletions(&segs, &m, NOW, HIGH - 0.001, HIGH, LOW, HARD_FLOOR).is_empty());
     // Boundary: usage exactly at high is NOT above it.
@@ -220,8 +248,9 @@ fn plan_watermark_drain_to_low_simulation() {
     // Simulate the caller's batch loop: delete oldest-first while usage
     // stays above low; with enough segments the loop must stop at/below low
     // and leave newer segments untouched.
-    let segs: Vec<(i64, String, String, u64)> =
-        (0..10).map(|i| seg(i, "cam", "main", NOW - (10 - i as u64) * 1000)).collect();
+    let segs: Vec<(i64, String, String, u64)> = (0..10)
+        .map(|i| seg(i, "cam", "main", NOW - (10 - i as u64) * 1000))
+        .collect();
     let m = ages(&[]);
     let plan = plan_deletions(&segs, &m, NOW, 0.95, HIGH, LOW, HARD_FLOOR);
     assert_eq!(plan.len(), 10);
@@ -236,17 +265,28 @@ fn plan_watermark_drain_to_low_simulation() {
         deleted.push(*id);
     }
     assert!(usage <= LOW, "drain must reach the low watermark");
-    assert_eq!(deleted.len(), 2, "0.95 → 0.90 → 0.85 takes exactly 2 batches of 5%");
+    assert_eq!(
+        deleted.len(),
+        2,
+        "0.95 → 0.90 → 0.85 takes exactly 2 batches of 5%"
+    );
     assert_eq!(deleted, vec![0, 1], "oldest-first");
 }
 
 #[test]
 fn plan_hard_floor_ignores_max_age() {
     // Everything is young relative to a huge max_age, but usage > 0.99.
-    let segs = vec![seg(1, "cam", "main", NOW - 10), seg(2, "cam", "main", NOW - 5)];
+    let segs = vec![
+        seg(1, "cam", "main", NOW - 10),
+        seg(2, "cam", "main", NOW - 5),
+    ];
     let m = ages(&[("cam", "main", u64::MAX / 2)]);
     let got = plan_deletions(&segs, &m, NOW, 0.995, HIGH, LOW, HARD_FLOOR);
-    assert_eq!(got, vec![1, 2], "hard floor deletes everything oldest-first");
+    assert_eq!(
+        got,
+        vec![1, 2],
+        "hard floor deletes everything oldest-first"
+    );
     // At exactly the floor there is no hard-floor behavior. (high = 1.0 so
     // the watermark branch cannot mask this bound either — same convention
     // as the lib-level retention::tests::boundaries test.)
@@ -329,7 +369,10 @@ async fn retention_expiry_and_orphan_sweep() {
         if gone_old && gone_orphan && empty {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "retention pass did not delete expired/orphan files");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "retention pass did not delete expired/orphan files"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
@@ -411,10 +454,7 @@ async fn recorder_indexes_fake_ffmpeg_segments() {
         let root_for_task = root2.clone();
         async move {
             std::env::set_var("FAKE_ARGS_FILE", &args_file);
-            recorder::run_recorder(
-                cam, st, db_for_task, root_for_task, bin_str, 1, rx,
-            )
-            .await
+            recorder::run_recorder(cam, st, db_for_task, root_for_task, bin_str, 1, rx).await
         }
     });
     // NOTE: keep `tx` bound and alive until shutdown below; `let _ = tx`
@@ -428,7 +468,10 @@ async fn recorder_indexes_fake_ffmpeg_segments() {
         if rows.len() >= 2 {
             break rows;
         }
-        assert!(std::time::Instant::now() < deadline, "recorder did not index segments");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recorder did not index segments"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
 
@@ -468,11 +511,17 @@ async fn recorder_indexes_fake_ffmpeg_segments() {
         "seg_%06d.mp4.part",
         "-segment_start_number",
     ] {
-        assert!(first_run.contains(needle), "ffmpeg args missing {needle:?}:\n{first_run}");
+        assert!(
+            first_run.contains(needle),
+            "ffmpeg args missing {needle:?}:\n{first_run}"
+        );
     }
     // Restart safety: start number was 0 on a fresh directory.
     let argv: Vec<&str> = first_run.lines().collect();
-    let sn = argv.iter().position(|a| *a == "-segment_start_number").unwrap();
+    let sn = argv
+        .iter()
+        .position(|a| *a == "-segment_start_number")
+        .unwrap();
     assert_eq!(argv[sn + 1], "0");
 
     // Shutdown must kill+reap and return Ok (fake already exited, but the
@@ -542,8 +591,12 @@ async fn recorder_no_restart_storm_while_streaming() {
 
     let trace = dir.path().join("fake.trace");
     std::env::set_var("FAKE_TRACE", &trace);
-    eprintln!("TEST: bin={} exists={} mode={:?}", bin.display(), bin.exists(),
-        std::fs::metadata(&bin).map(|m| m.permissions().mode()));
+    eprintln!(
+        "TEST: bin={} exists={} mode={:?}",
+        bin.display(),
+        bin.exists(),
+        std::fs::metadata(&bin).map(|m| m.permissions().mode())
+    );
 
     let cam = camera("camS", &[("main", "1s")]);
     let st = cam.streams[0].clone();
@@ -574,7 +627,11 @@ async fn recorder_no_restart_storm_while_streaming() {
                 if p.is_dir() {
                     if let Ok(sub) = std::fs::read_dir(&p) {
                         for e2 in sub.flatten() {
-                            v.push(format!("{}/{}", p.file_name().unwrap_or_default().to_string_lossy(), e2.file_name().to_string_lossy()));
+                            v.push(format!(
+                                "{}/{}",
+                                p.file_name().unwrap_or_default().to_string_lossy(),
+                                e2.file_name().to_string_lossy()
+                            ));
                         }
                     }
                 }
