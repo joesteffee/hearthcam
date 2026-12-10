@@ -1056,29 +1056,60 @@ pub fn reap_idle_sessions(sessions: &SharedSessions) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Pick the ffmpeg H.264 encoder for `transcode.engine`:
-/// `"nvenc"` -> h264_nvenc, `"cpu"` -> libx264, `"auto"` -> probe
-/// `ffmpeg -encoders` for h264_nvenc, else libx264. GPU is never a hard
+/// `"nvenc"` -> h264_nvenc, `"cpu"` -> libx264, `"auto"` -> try to encode a
+/// few synthetic frames with h264_nvenc, else libx264. GPU is never a hard
 /// dependency (auto falls back silently).
 pub fn select_encoder(engine: &str, ffmpeg_bin: &str) -> String {
     match engine {
-        "nvenc" => "h264_nvenc".to_string(),
         "cpu" => "libx264".to_string(),
-        // "auto" (and anything unknown): probe.
+        // "nvenc": the operator asked for it explicitly - honour it and let a
+        // real failure surface in the logs rather than silently downgrading.
+        "nvenc" => "h264_nvenc".to_string(),
+        // "auto" (and anything unknown): an AVAILABILITY probe is not enough.
+        // The image's ffmpeg may list h264_nvenc while the host driver is too
+        // old to load it, which is exactly the failure seen on Tower
+        // (driver 595.84 / NVENC API 13.0 vs ffmpeg requiring 13.1+):
+        // "Driver does not support the required nvenc API version".
+        // Probe by ENCODING a few synthetic frames instead.
         _ => {
-            let probed = std::process::Command::new(ffmpeg_bin)
-                .args(["-hide_banner", "-loglevel", "error", "-encoders"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).contains("h264_nvenc"))
-                .unwrap_or(false);
-            if probed {
-                info!("transcode: h264_nvenc available — using NVENC");
+            if encoder_works("h264_nvenc", ffmpeg_bin) {
+                info!("transcode: h264_nvenc usable - using NVENC");
                 "h264_nvenc".to_string()
             } else {
-                info!("transcode: h264_nvenc not available — using libx264");
+                info!("transcode: h264_nvenc unusable (driver/API mismatch?) - using libx264");
                 "libx264".to_string()
             }
         }
     }
+}
+
+/// True when `encoder` can actually open an encode session with `ffmpeg_bin`.
+///
+/// Listing the encoder is not proof: NVENC needs a host driver new enough for
+/// the ffmpeg build's NVENC API version, so a present encoder can still fail
+/// at session open. Encoding a handful of synthetic frames to `-f null`
+/// exercises the real path and costs ~200 ms, once per transcoder spawn.
+fn encoder_works(encoder: &str, ffmpeg_bin: &str) -> bool {
+    std::process::Command::new(ffmpeg_bin)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:size=128x128:rate=5",
+            "-frames:v",
+            "4",
+            "-c:v",
+            encoder,
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map(|o| o.status.success() && o.stderr.is_empty())
+        .unwrap_or(false)
 }
 
 /// ffmpeg args for the transcode subprocess: raw HEVC Annex-B in, H.264 out.
