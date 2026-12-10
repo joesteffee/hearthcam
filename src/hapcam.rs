@@ -388,6 +388,16 @@ impl RtpSession {
     }
 }
 
+/// Local IP of the interface used to reach `peer`, discovered without sending
+/// a packet (UDP `connect` only installs a route).
+fn route_local_ip(peer: SocketAddr) -> Option<String> {
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect(peer).ok()?;
+    let addr = probe.local_addr().ok()?;
+    let ip = addr.ip();
+    (!ip.is_unspecified()).then(|| ip.to_string())
+}
+
 /// All live camera sessions, keyed by session UUID. Shared between the HAP
 /// write sink (insert/remove) and the pump (send). Locks are held only for
 /// short synchronous spans — no await while locked.
@@ -547,11 +557,12 @@ impl HapCamSink {
         )
         .map_err(|e| HapError::Protocol(format!("RtpSession::new: {e}")))?;
         let local_port = session.socket.local_addr().map(|a| a.port()).unwrap_or(0);
-        let local_ip = session
-            .socket
-            .local_addr()
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|_| "0.0.0.0".into());
+        // The send socket is bound to 0.0.0.0:0, so its own `local_addr()` is
+        // 0.0.0.0 — an address the controller cannot send SRTP to, which leaves
+        // the tile on "loading" forever. Resolve the address of the interface
+        // that actually routes to this controller by UDP-connecting a throwaway
+        // socket to it (no packets are sent; `connect` only sets the route).
+        let local_ip = route_local_ip(video_addr).unwrap_or_else(|| "0.0.0.0".into());
 
         let resp = camera::encode_setup_endpoints_response(
             &req.session_id,
