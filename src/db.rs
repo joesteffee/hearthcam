@@ -133,9 +133,44 @@ impl Db {
             .with_context(|| format!("opening sqlite db {}", path.display()))?;
         conn.execute_batch(SCHEMA)
             .context("applying schema/pragmas")?;
+        Self::migrate_unique_segment_path(&conn)?;
         Ok(Self {
             _conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// A segment file is exactly one row.
+    ///
+    /// `index_trailing` re-walks the directory on every start and derives the
+    /// row's timestamps from file arrival order, so a restart re-indexes the
+    /// same paths and the library lists each clip N times (observed: 12 rows
+    /// per path after 12 restarts). The unique index makes `insert_segment`
+    /// idempotent; older databases must be deduplicated first or creating the
+    /// index fails.
+    fn migrate_unique_segment_path(conn: &rusqlite::Connection) -> Result<()> {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_segments_path')",
+            [],
+            |row| row.get(0),
+        )?;
+        if present {
+            return Ok(());
+        }
+        let removed = conn.execute(
+            "DELETE FROM segments WHERE id NOT IN (SELECT MIN(id) FROM segments GROUP BY path)",
+            [],
+        )?;
+        if removed > 0 {
+            tracing::warn!(
+                removed,
+                "db: removed duplicate segment rows before adding the unique path index"
+            );
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_segments_path ON segments(path)",
+            [],
+        )?;
+        Ok(())
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>> {
@@ -144,13 +179,19 @@ impl Db {
             .map_err(|e| anyhow::anyhow!("db mutex poisoned: {e}"))
     }
 
-    /// Insert a segment row; returns the new id.
+    /// Insert a segment row; returns the row id.
+    ///
+    /// Idempotent on `path`: a restart re-walks the directory and would
+    /// otherwise index every existing segment again. `ON CONFLICT DO NOTHING`
+    /// with the unique `idx_segments_path` makes the second attempt a no-op and
+    /// the returned id refers to the existing row.
     pub fn insert_segment(&self, seg: &NewSegment) -> Result<i64> {
         validate_relative_path(&seg.path)?;
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO segments (camera, tier, path, start_ms, end_ms, bytes, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO NOTHING",
             rusqlite::params![
                 seg.camera,
                 seg.tier,
@@ -161,7 +202,15 @@ impl Db {
                 now_ms() as i64
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        // `last_insert_rowid()` is meaningless when the row already existed, so
+        // look the id up by path. Both branches agree on the same row.
+        let id = conn
+            .query_row(
+                "SELECT id FROM segments WHERE path = ?1",
+                rusqlite::params![seg.path],
+                |row| row.get::<_, i64>(0),
+            )?;
+        Ok(id)
     }
 
     /// Segments of one (camera, tier) overlapping `[from_ms, to_ms]`,
@@ -263,6 +312,48 @@ mod tests {
         assert!(validate_relative_path("../escape.mp4").is_err());
         assert!(validate_relative_path("cam/../../escape.mp4").is_err());
         assert!(validate_relative_path("cam\\..\\escape.mp4").is_err());
+    }
+
+    #[test]
+    fn insert_segment_is_idempotent_on_path() {
+        // A restart re-walks the directory and re-indexes the same files; that
+        // must not duplicate rows (each copy makes the UI list the clip again).
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let seg = NewSegment {
+            camera: "cam".into(),
+            tier: "main".into(),
+            path: "cam/main/2026/12/10/seg_000000.mp4".into(),
+            start_ms: 1_000,
+            end_ms: 11_000,
+            bytes: 42,
+        };
+        let first = db.insert_segment(&seg).unwrap();
+        let second = db.insert_segment(&seg).unwrap();
+        assert_eq!(first, second, "same row, not a new one");
+        assert_eq!(db.stats().unwrap().0, 1, "still exactly one row");
+    }
+
+    #[test]
+    fn migrate_dedupes_segment_paths_before_indexing() {
+        // An older database (no unique index) can already hold duplicates, and
+        // creating the index would fail without the cleanup step.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute_batch(SCHEMA).unwrap();
+            for _ in 0..3 {
+                raw.execute(
+                    "INSERT INTO segments (camera, tier, path, start_ms, end_ms, bytes, created_ms)
+                     VALUES ('cam', 'main', 'cam/main/x.mp4', 1, 2, 3, 4)",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.stats().unwrap().0, 1, "duplicates collapsed to one row");
     }
 
     #[test]

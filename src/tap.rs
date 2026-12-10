@@ -47,6 +47,12 @@ use crate::{StreamKey, TapFrame};
 /// are delivered as `(StreamKey, TapFrame)` pairs.
 ///
 /// Implementation: tokio broadcast channel. `publish` drops frames when no
+/// (SPS, PPS) NAL units as the camera last sent them.
+pub type SpsPps = (Vec<u8>, Vec<u8>);
+
+/// Latest SPS/PPS per stream key, shared between all subscribers.
+type ConfigCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<StreamKey, SpsPps>>>;
+
 /// subscriber keeps up (lagging receivers get `RecvError::Lagged` and resync).
 #[derive(Clone)]
 pub struct TapHub {
@@ -54,8 +60,7 @@ pub struct TapHub {
     /// Shared cache of the latest SPS/PPS NAL units per stream key.
     /// New subscribers can request these immediately instead of waiting
     /// for the camera to send them again (which can be 30-60 seconds).
-    config_cache:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<StreamKey, (Vec<u8>, Vec<u8>)>>>,
+    config_cache: ConfigCache,
 }
 
 impl TapHub {
