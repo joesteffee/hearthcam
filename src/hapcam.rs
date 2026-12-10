@@ -1364,9 +1364,13 @@ impl Transcoder {
     /// the encoder is behind, the whole frame is dropped (video is real-time,
     /// not a file) instead of leaving a partial frame in the stream.
     pub fn feed(&self, au: &[Vec<u8>]) {
-        if let Err(err) = self.nal_tx.try_send(au.to_vec()) {
-            if matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
-                debug!("transcoder queue closed — dropping video until restart");
+        match self.nal_tx.try_send(au.to_vec()) {
+            Ok(()) => debug!(nals = au.len(), "transcoder fed an access unit"),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                debug!("transcoder behind — dropped a whole access unit")
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                debug!("transcoder queue closed — dropping video until restart")
             }
         }
     }
