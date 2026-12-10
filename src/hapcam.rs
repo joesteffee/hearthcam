@@ -755,24 +755,36 @@ impl homecore_hap::ResourceSnapshotSource for RecorderSnapshotSource {
                 .cloned()
                 .ok_or_else(|| HapError::Protocol("snapshot: no camera mapped".into()))?,
         };
-        // Live restream first: it has a frame within a second of now. Recording
-        // fallback only when the restream is off, because a segment can be up
-        // to `segment_secs` old.
+        // Newest recorded segment FIRST. `-sseof -1` on a completed fMP4 file
+        // decodes its last frame in ~0.5 s; grabbing the same frame from the
+        // live restream takes ~12 s because ffmpeg must probe the RTSP stream
+        // and wait for the next keyframe + SPS/PPS (measured live 2026-12-10).
+        // The Home app's `POST /resource` times out well before 12 s, which is
+        // what left the camera tile stuck on "loading". A segment is at most
+        // `segment_secs` stale (10 s by default) — acceptable for a tile still.
+        if let Some(segment) = self
+            .newest_segment(&camera, "main")
+            .or_else(|| self.newest_segment(&camera, "sub"))
+        {
+            let segment = segment.to_string_lossy().into_owned();
+            match self.grab(&segment, true, width, height) {
+                Ok(jpeg) => return Ok(jpeg),
+                Err(error) => {
+                    debug!(camera, %error, "snapshot: segment grab failed, trying live")
+                }
+            }
+        }
+        // Fall back to the live restream (slower, but fresher) when no
+        // finished segment exists yet — e.g. the very first seconds after boot.
         if let Some(url) = self.live_url(&camera) {
             if let Ok(jpeg) = self.grab(url, false, width, height) {
                 return Ok(jpeg);
             }
-            debug!(camera, "snapshot: live grab failed, trying newest segment");
+            debug!(camera, "snapshot: live grab failed too");
         }
-        let segment = self
-            .newest_segment(&camera, "main")
-            .or_else(|| self.newest_segment(&camera, "sub"))
-            .ok_or_else(|| {
-                HapError::Protocol(format!("snapshot: no live stream or segment for {camera}"))
-            })?;
-        let segment = segment.to_string_lossy().into_owned();
-        self.grab(&segment, true, width, height)
-            .map_err(|error| HapError::Protocol(format!("snapshot {camera}: {error}")))
+        Err(HapError::Protocol(format!(
+            "snapshot: no usable segment or live stream for {camera}"
+        )))
     }
 }
 
