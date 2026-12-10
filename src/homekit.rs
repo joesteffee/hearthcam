@@ -629,7 +629,7 @@ async fn run_pump(
                         *seen.entry((cam.clone(), key.tier.clone())).or_default() += 1;
                         if transcoders.contains_key(cam.as_str()) {
                             if let Some(t) = transcoders.get_mut(cam.as_str()) {
-                                t.feed(&nal).await;
+                                t.feed(&nal);
                             }
                         } else {
                             let acc = accumulators.entry(cam.clone()).or_default();

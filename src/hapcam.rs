@@ -1152,7 +1152,15 @@ pub fn transcode_args(encoder: &str) -> Vec<String> {
 /// Annex-B into NALs, groups them into access units with the
 /// paramset/VCL heuristic, and forwards complete AUs on an mpsc channel.
 pub struct Transcoder {
-    stdin: Option<tokio::process::ChildStdin>,
+    /// NALs queued for the writer task that owns ffmpeg's stdin.
+    ///
+    /// ffmpeg buffers its input while probing, so a direct `write_all` to its
+    /// stdin blocks as soon as the pipe fills (64 KiB). Awaiting that inside
+    /// the pump's `select!` froze the pump for EVERY camera — including the
+    /// H.264 ones that need no transcode. The writer runs on its own task and
+    /// the pump only does a non-blocking `try_send`, dropping frames when the
+    /// encoder falls behind rather than stalling delivery.
+    nal_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     child: tokio::process::Child,
     /// Encoder actually in use ("h264_nvenc" or "libx264").
     pub encoder: String,
@@ -1179,10 +1187,30 @@ impl Transcoder {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         let mut child = cmd.spawn().context("spawn ffmpeg transcoder")?;
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().context("ffmpeg stdout")?;
         let stderr = child.stderr.take();
         info!(encoder = %encoder, "transcoder spawned (HEVC in -> H.264 out)");
+
+        // Writer task: owns ffmpeg's stdin so a blocking pipe write can never
+        // stall the pump.
+        let (nal_tx, mut nal_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let Some(stdin) = stdin.as_mut() else {
+                return;
+            };
+            while let Some(nal) = nal_rx.recv().await {
+                let mut data = Vec::with_capacity(4 + nal.len());
+                data.extend_from_slice(&[0, 0, 0, 1]);
+                data.extend_from_slice(&nal);
+                if stdin.write_all(&data).await.is_err() {
+                    debug!("transcoder stdin closed — dropping queued NALs");
+                    return;
+                }
+            }
+            let _ = stdin.flush().await;
+        });
 
         // Reader task: stdout -> Annex-B split -> AU grouping -> tx.
         tokio::spawn(async move {
@@ -1244,7 +1272,7 @@ impl Transcoder {
         }
 
         Ok(Self {
-            stdin,
+            nal_tx,
             child,
             encoder,
         })
@@ -1252,17 +1280,12 @@ impl Transcoder {
 
     /// Queue one bare HEVC NAL for transcoding (wrapped in a 4-byte start
     /// code). Never fails the pump: a dead pipe logs once and drops.
-    pub async fn feed(&mut self, nal: &[u8]) {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return; // pipe closed; drop silently
-        };
-        use tokio::io::AsyncWriteExt as _;
-        let mut data = Vec::with_capacity(4 + nal.len());
-        data.extend_from_slice(&[0, 0, 0, 1]);
-        data.extend_from_slice(nal);
-        if let Err(e) = stdin.write_all(&data).await {
-            warn!(error = %e, "transcoder stdin write failed — dropping video until restart");
-            self.stdin = None;
+    /// Queue one HEVC NAL for encoding. Never blocks: when the encoder is
+    /// behind, the frame is dropped (video is real-time, not a file).
+    pub fn feed(&self, nal: &[u8]) {
+        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = self.nal_tx.try_send(nal.to_vec())
+        {
+            debug!("transcoder queue closed — dropping video until restart");
         }
     }
 
