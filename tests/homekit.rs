@@ -444,3 +444,91 @@ fn spike_constants_match_plan() {
     assert_eq!(rtp::PT_VIDEO, 96);
     assert_eq!(rtp::PT_AUDIO, 97);
 }
+
+// ---------------------------------------------------------------------------
+// HAP TLV byte order — REGRESSION (live bug 2026-12-10)
+//
+// HAP encodes every multi-byte TLV integer LITTLE-endian: HAP-NodeJS routes
+// `tlv.writeUInt16`/`writeUInt32` to `writeUInt16LE`/`writeUInt32LE`, and
+// HAP-python uses `struct.pack("<H", …)`. We used `to_be_bytes()` throughout
+// `vendor/homecore-hap/src/camera.rs`, which made iOS read 1920x1080 as
+// 32775x14340, reject the whole SupportedVideoStreamConfiguration, and never
+// write SetupEndpoints — the Home app tile sat on "loading" forever and the
+// server logged repeated `GET /characteristics?id=1.8` with no stream setup.
+// ---------------------------------------------------------------------------
+
+fn sample_video_config() -> VideoCodecConfiguration {
+    VideoCodecConfiguration {
+        codec_type: VIDEO_CODEC_H264,
+        profile_ids: vec![0, 1, 2],
+        levels: vec![0, 1, 2],
+        attributes: vec![(1920, 1080, 30)],
+        rtp_params: vec![],
+    }
+}
+
+#[test]
+fn video_attributes_encode_width_and_height_little_endian() {
+    let blob = camera::encode_supported_video(&[sample_video_config()]);
+    // ImageWidth(1) len=2 1920 -> 80 07, ImageHeight(2) len=2 1080 -> 38 04,
+    // FrameRate(3) len=1 30 -> 1e.
+    let want = [0x01u8, 0x02, 0x80, 0x07, 0x02, 0x02, 0x38, 0x04, 0x03, 0x01, 0x1e];
+    assert!(
+        blob.windows(want.len()).any(|w| w == want),
+        "video attributes must be little-endian; blob={blob:02x?}"
+    );
+    let be = [0x01u8, 0x02, 0x07, 0x80, 0x02, 0x02, 0x04, 0x38];
+    assert!(
+        !blob.windows(be.len()).any(|w| w == be),
+        "big-endian width/height must not appear"
+    );
+}
+
+#[test]
+fn setup_endpoints_parses_controller_ports_little_endian() {
+    let mut addr = homecore_hap::protocol::Tlv8::default();
+    addr.insert(1, vec![4u8]); // IPv4
+    addr.insert(2, b"192.168.10.39".to_vec());
+    addr.insert(3, 61000u16.to_le_bytes()); // VideoRTPPort
+    addr.insert(4, 61002u16.to_le_bytes()); // AudioRTPPort
+    let crypto = {
+        // CryptoSuite(1)=1, MasterKey(2)=16B, MasterSalt(3)=14B
+        let mut c = homecore_hap::protocol::Tlv8::default();
+        c.insert(1, vec![CRYPTO_AES_CM_128_HMAC_SHA1_80]);
+        c.insert(2, vec![7u8; 16]);
+        c.insert(3, vec![9u8; 14]);
+        c.encode()
+    };
+    let mut t = homecore_hap::protocol::Tlv8::default();
+    t.insert(1, b"SID".to_vec());
+    t.insert(2, vec![0u8]);
+    t.insert(3, addr.encode());
+    t.insert(4, crypto.clone());
+    t.insert(5, crypto);
+    let blob = t.encode();
+    let req = camera::SetupEndpointsRequest::parse(&blob).expect("parse setup endpoints");
+    assert_eq!(req.address.ip, "192.168.10.39");
+    assert_eq!(req.address.video_rtp_port, 61000);
+    assert_eq!(req.address.audio_rtp_port, 61002);
+}
+
+#[test]
+fn rtp_params_ssrc_and_mtu_are_little_endian() {
+    let p = camera::RtpParams {
+        payload_type: 99,
+        ssrc: 0x0102_0304,
+        max_bitrate_kbps: 2000,
+        rtcp_interval: 5.0,
+        max_mtu: 1400,
+        comfort_noise_payload_type: None,
+    };
+    let blob = p.encode();
+    assert!(
+        blob.windows(4).any(|w| w == [0x04, 0x03, 0x02, 0x01]),
+        "SSRC must be little-endian; blob={blob:02x?}"
+    );
+    assert!(
+        blob.windows(2).any(|w| w == [0x78, 0x05]),
+        "MaxMTU 1400 must be little-endian 78 05"
+    );
+}

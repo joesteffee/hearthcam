@@ -71,10 +71,10 @@ impl RtpParams {
     pub fn encode(&self) -> Vec<u8> {
         let mut t = Tlv8::default();
         t.insert(1, vec![self.payload_type]);
-        t.insert(2, self.ssrc.to_be_bytes());
-        t.insert(3, self.max_bitrate_kbps.to_be_bytes());
-        t.insert(4, self.rtcp_interval.to_be_bytes());
-        t.insert(5, self.max_mtu.to_be_bytes());
+        t.insert(2, self.ssrc.to_le_bytes());
+        t.insert(3, self.max_bitrate_kbps.to_le_bytes());
+        t.insert(4, self.rtcp_interval.to_le_bytes());
+        t.insert(5, self.max_mtu.to_le_bytes());
         if let Some(cn) = self.comfort_noise_payload_type {
             t.insert(6, vec![cn]);
         }
@@ -91,22 +91,22 @@ impl RtpParams {
         let ssrc = t
             .get(2)
             .and_then(|v| v.try_into().ok())
-            .map(u32::from_be_bytes)
+            .map(u32::from_le_bytes)
             .ok_or_else(|| HapError::Protocol("RTPParams: missing SSRC".into()))?;
         let bitrate = t
             .get(3)
             .and_then(|v| v.try_into().ok())
-            .map(u16::from_be_bytes)
+            .map(u16::from_le_bytes)
             .unwrap_or(0);
         let rtcp = t
             .get(4)
             .and_then(|v| v.try_into().ok())
-            .map(f32::from_be_bytes)
+            .map(f32::from_le_bytes)
             .unwrap_or(5.0);
         let mtu = t
             .get(5)
             .and_then(|v| v.try_into().ok())
-            .map(u16::from_be_bytes)
+            .map(u16::from_le_bytes)
             .unwrap_or(1400);
         let cn = t.byte(6);
         Ok(Self {
@@ -153,9 +153,15 @@ impl VideoCodecConfiguration {
             (2, params.encode()),
         ];
         for (w, h, f) in &self.attributes {
+            // ImageWidth/ImageHeight are 16-bit LITTLE-endian per HAP
+            // (HAP-NodeJS `writeUInt16LE`, HAP-python `struct.pack("<H", …)`).
+            // Encoding them big-endian makes iOS read 1920 as 32775 and
+            // reject the whole supported-video configuration, so it never
+            // writes SetupEndpoints and the camera tile stays "loading"
+            // (2026-12-10).
             let mut t = Tlv8::default();
-            t.insert(1, w.to_be_bytes());
-            t.insert(2, h.to_be_bytes());
+            t.insert(1, w.to_le_bytes());
+            t.insert(2, h.to_le_bytes());
             t.insert(3, vec![*f]);
             items.push((3, t.encode()));
         }
@@ -189,15 +195,16 @@ impl VideoCodecConfiguration {
             // concatenates repeated items, so re-split into structs first.
             for sb in split_structs(ab)? {
                 let a = Tlv8::parse(sb)?;
+                // Little-endian, matching the encoder above and HAP-NodeJS.
                 let w = a
                     .get(1)
                     .and_then(|v| v.try_into().ok())
-                    .map(u16::from_be_bytes)
+                    .map(u16::from_le_bytes)
                     .unwrap_or(0);
                 let h = a
                     .get(2)
                     .and_then(|v| v.try_into().ok())
-                    .map(u16::from_be_bytes)
+                    .map(u16::from_le_bytes)
                     .unwrap_or(0);
                 let f = a.byte(3).unwrap_or(0);
                 attributes.push((w, h, f));
@@ -369,12 +376,12 @@ impl SetupEndpointsRequest {
         let video_rtp_port = at
             .get(3)
             .and_then(|v| v.try_into().ok())
-            .map(u16::from_be_bytes)
+            .map(u16::from_le_bytes)
             .ok_or_else(|| HapError::Protocol("SetupEndpoints: missing VideoRTPPort".into()))?;
         let audio_rtp_port = at
             .get(4)
             .and_then(|v| v.try_into().ok())
-            .map(u16::from_be_bytes)
+            .map(u16::from_le_bytes)
             .unwrap_or(0);
         let cb = t
             .get(4)
@@ -416,8 +423,8 @@ pub fn encode_setup_endpoints_response(
     let mut addr = Tlv8::default();
     addr.insert(1, vec![4u8]); // IPv4
     addr.insert(2, ip.as_bytes().to_vec());
-    addr.insert(3, video_rtp_port.to_be_bytes());
-    addr.insert(4, audio_rtp_port.to_be_bytes());
+    addr.insert(3, video_rtp_port.to_le_bytes());
+    addr.insert(4, audio_rtp_port.to_le_bytes());
     let crypto = encode_crypto(crypto_suite, master_key, master_salt);
     encode_items([
         (1, session_id.as_bytes()),
@@ -425,8 +432,8 @@ pub fn encode_setup_endpoints_response(
         (3, &addr.encode()),
         (4, &crypto),
         (5, &crypto),
-        (6, video_ssrc.to_be_bytes().as_slice()),
-        (7, audio_ssrc.to_be_bytes().as_slice()),
+        (6, video_ssrc.to_le_bytes().as_slice()),
+        (7, audio_ssrc.to_le_bytes().as_slice()),
     ])
 }
 
@@ -441,12 +448,12 @@ pub fn parse_setup_endpoints_response(blob: &[u8]) -> Result<(String, u32, u32),
     let vssrc = t
         .get(6)
         .and_then(|v| v.try_into().ok())
-        .map(u32::from_be_bytes)
+        .map(u32::from_le_bytes)
         .unwrap_or(0);
     let assrc = t
         .get(7)
         .and_then(|v| v.try_into().ok())
-        .map(u32::from_be_bytes)
+        .map(u32::from_le_bytes)
         .unwrap_or(0);
     Ok((session_id, vssrc, assrc))
 }
@@ -633,8 +640,8 @@ mod tests {
         let mut addr = Tlv8::default();
         addr.insert(1, vec![4u8]);
         addr.insert(2, b"192.168.10.50".to_vec());
-        addr.insert(3, 5000u16.to_be_bytes());
-        addr.insert(4, 5002u16.to_be_bytes());
+        addr.insert(3, 5000u16.to_le_bytes());
+        addr.insert(4, 5002u16.to_le_bytes());
         let crypto = encode_crypto(CRYPTO_AES_CM_128_HMAC_SHA1_80, &[7u8; 16], &[9u8; 14]);
         let req = encode_items([
             (1, b"session-uuid-1".as_slice()),
