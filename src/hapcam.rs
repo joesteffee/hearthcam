@@ -986,6 +986,8 @@ fn send_video_au_ts_impl(
         // picture, and sending P-frames ahead of it only burns bandwidth.
         if sess.need_keyframe {
             if !au.iter().any(|n| rtp::is_idr(n)) {
+                let types: Vec<u8> = au.iter().map(|n| rtp::nal_unit_type(n)).collect();
+                debug!(session = %sess.id, camera, ?types, "waiting for a keyframe, dropping AU");
                 continue;
             }
             sess.need_keyframe = false;
