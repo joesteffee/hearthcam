@@ -1235,7 +1235,7 @@ pub struct Transcoder {
     /// H.264 ones that need no transcode. The writer runs on its own task and
     /// the pump only does a non-blocking `try_send`, dropping frames when the
     /// encoder falls behind rather than stalling delivery.
-    nal_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    nal_tx: tokio::sync::mpsc::Sender<Vec<Vec<u8>>>,
     child: tokio::process::Child,
     /// Encoder actually in use ("h264_nvenc" or "libx264").
     pub encoder: String,
@@ -1269,18 +1269,25 @@ impl Transcoder {
 
         // Writer task: owns ffmpeg's stdin so a blocking pipe write can never
         // stall the pump.
-        let (nal_tx, mut nal_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let (nal_tx, mut nal_rx) = tokio::sync::mpsc::channel::<Vec<Vec<u8>>>(8);
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt as _;
             let Some(stdin) = stdin.as_mut() else {
                 return;
             };
-            while let Some(nal) = nal_rx.recv().await {
-                let mut data = Vec::with_capacity(4 + nal.len());
-                data.extend_from_slice(&[0, 0, 0, 1]);
-                data.extend_from_slice(&nal);
+            while let Some(au) = nal_rx.recv().await {
+                // Write whole access units. A HEVC frame can span many NALs
+                // (slice segments); queueing NALs individually let the
+                // non-blocking feeder drop one mid-frame, and ffmpeg then
+                // reported "First slice in a frame missing" / "Could not find
+                // ref with POC" and never recovered its reference state.
+                let mut data = Vec::with_capacity(au.iter().map(|n| n.len() + 4).sum());
+                for nal in &au {
+                    data.extend_from_slice(&[0, 0, 0, 1]);
+                    data.extend_from_slice(nal);
+                }
                 if stdin.write_all(&data).await.is_err() {
-                    debug!("transcoder stdin closed — dropping queued NALs");
+                    debug!("transcoder stdin closed — dropping queued frames");
                     return;
                 }
             }
@@ -1353,14 +1360,14 @@ impl Transcoder {
         })
     }
 
-    /// Queue one bare HEVC NAL for transcoding (wrapped in a 4-byte start
-    /// code). Never fails the pump: a dead pipe logs once and drops.
-    /// Queue one HEVC NAL for encoding. Never blocks: when the encoder is
-    /// behind, the frame is dropped (video is real-time, not a file).
-    pub fn feed(&self, nal: &[u8]) {
-        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = self.nal_tx.try_send(nal.to_vec())
-        {
-            debug!("transcoder queue closed — dropping video until restart");
+    /// Queue one complete HEVC access unit for encoding. Never blocks: when
+    /// the encoder is behind, the whole frame is dropped (video is real-time,
+    /// not a file) instead of leaving a partial frame in the stream.
+    pub fn feed(&self, au: &[Vec<u8>]) {
+        if let Err(err) = self.nal_tx.try_send(au.to_vec()) {
+            if matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
+                debug!("transcoder queue closed — dropping video until restart");
+            }
         }
     }
 

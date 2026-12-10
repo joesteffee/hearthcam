@@ -648,24 +648,30 @@ async fn run_pump(
                                 entry.1 = nal.clone();
                             }
                         }
-                        if transcoders.contains_key(cam.as_str()) {
-                            if let Some(t) = transcoders.get_mut(cam.as_str()) {
-                                t.feed(&nal);
-                            }
-                        } else {
-                            let acc = accumulators.entry(cam.clone()).or_default();
-                            if acc.pts != Some(pts_ms) {
-                                if let Some(pts) = acc.pts.take() {
-                                    let nals = std::mem::take(&mut acc.nals);
+                        // Both paths group NALs into access units: a HEVC
+                        // frame can span many slice NALs, so the transcoder
+                        // must receive whole frames or its decoder loses the
+                        // reference state ("First slice in a frame missing").
+                        let acc = accumulators.entry(cam.clone()).or_default();
+                        if acc.pts != Some(pts_ms) {
+                            if let Some(pts) = acc.pts.take() {
+                                let nals = std::mem::take(&mut acc.nals);
+                                if let Some(t) = transcoders.get_mut(cam.as_str()) {
+                                    t.feed(&nals);
+                                } else {
                                     let _ = hapcam::send_video_au(&sessions, cam, &nals, pts);
                                 }
-                                acc.pts = Some(pts_ms);
-                                acc.nals.push(nal);
-                            } else {
-                                acc.nals.push(nal);
-                                if acc.nals.len() >= MAX_AU_NALS {
-                                    if let Some(pts) = acc.pts.take() {
-                                        let nals = std::mem::take(&mut acc.nals);
+                            }
+                            acc.pts = Some(pts_ms);
+                            acc.nals.push(nal);
+                        } else {
+                            acc.nals.push(nal);
+                            if acc.nals.len() >= MAX_AU_NALS {
+                                if let Some(pts) = acc.pts.take() {
+                                    let nals = std::mem::take(&mut acc.nals);
+                                    if let Some(t) = transcoders.get_mut(cam.as_str()) {
+                                        t.feed(&nals);
+                                    } else {
                                         let _ = hapcam::send_video_au(&sessions, cam, &nals, pts);
                                     }
                                 }
@@ -727,7 +733,11 @@ async fn run_pump(
     for (cam, acc) in &mut accumulators {
         if !acc.nals.is_empty() {
             if let Some(pts) = acc.pts {
-                let _ = hapcam::send_video_au(&sessions, cam, &acc.nals, pts);
+                if let Some(t) = transcoders.get_mut(cam.as_str()) {
+                    t.feed(&acc.nals);
+                } else {
+                    let _ = hapcam::send_video_au(&sessions, cam, &acc.nals, pts);
+                }
             }
         }
     }
