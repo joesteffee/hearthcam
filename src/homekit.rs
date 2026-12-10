@@ -59,7 +59,7 @@ use homecore_hap::{
     start_server, HapBridge, HapServerConfig, HapServerHandle, HapServiceRecord, MdnsAdvertiser,
     MdnsSdAdvertiser, NullAdvertiser, PairingStore, PairingStoreProvisioning,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{CameraConfig, HomekitConfig, TranscodeConfig};
 use crate::tap::TapHub;
@@ -587,6 +587,10 @@ async fn run_pump(
     let mut accumulators: HashMap<String, AuAccum> = HashMap::new();
     let mut free_ts: u32 = 0;
     let mut reap = tokio::time::interval(Duration::from_secs(30));
+    // Frames actually received per (camera, tier) since the last reap tick.
+    // Without this, a camera whose tap publishes nothing looks identical to a
+    // working one with no viewers.
+    let mut seen: HashMap<(String, String), u64> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -594,6 +598,14 @@ async fn run_pump(
             _ = reap.tick() => {
                 for id in hapcam::reap_idle_sessions(&sessions) {
                     info!(session = %id, "reaped idle HomeKit RTP session (no traffic for {}s)", hapcam::SESSION_TIMEOUT.as_secs());
+                }
+                if !seen.is_empty() {
+                    let summary: Vec<String> = seen
+                        .iter()
+                        .map(|((cam, tier), n)| format!("{cam}/{tier}={n}"))
+                        .collect();
+                    debug!(frames = %summary.join(" "), "tap frames in last 30s");
+                    seen.clear();
                 }
                 transcoders.retain(|name, t| {
                     if !t.alive() {
@@ -614,6 +626,7 @@ async fn run_pump(
                         if tier_by_camera.get(cam).is_some_and(|t| *t != key.tier) {
                             continue;
                         }
+                        *seen.entry((cam.clone(), key.tier.clone())).or_default() += 1;
                         if transcoders.contains_key(cam.as_str()) {
                             if let Some(t) = transcoders.get_mut(cam.as_str()) {
                                 t.feed(&nal).await;
