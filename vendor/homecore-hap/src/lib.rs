@@ -60,5 +60,6 @@ pub use ruview::RuViewToHapMapper;
 #[cfg(feature = "hap-server")]
 pub use server::{
     start_server, CharacteristicWrite, CharacteristicWriteSink, HapServerConfig, HapServerHandle,
+    ResourceSnapshotSource,
 };
 pub use session::{Session, SessionState};

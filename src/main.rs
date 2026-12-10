@@ -95,9 +95,13 @@ async fn main() -> Result<()> {
             cfg.homekit.clone(),
             hub.clone(),
             cfg.cameras.clone(),
-            cfg.transcode.clone(),
-            cfg.ffmpeg_bin.clone(),
-            cfg.data_dir.clone(),
+            hearthcam::homekit::MediaEnv {
+                ffmpeg_bin: cfg.ffmpeg_bin.clone(),
+                data_dir: cfg.data_dir.clone(),
+                restream: cfg.restream.clone(),
+                recordings_root: cfg.recordings.root.clone(),
+                transcode: cfg.transcode.clone(),
+            },
             shutdown_rx.resubscribe(),
         )));
     }

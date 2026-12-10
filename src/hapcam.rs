@@ -610,6 +610,172 @@ impl HapCamSink {
     }
 }
 
+/// hearthcam: `POST /resource` snapshot source. iOS asks for a still before
+/// any video arrives (it fills the Home app tile), so without it the tile stays
+/// blank until a stream starts. Snapshots are cut with ffmpeg from the live
+/// restream when it is running, else from the newest recorded segment.
+///
+/// Snapshot generation shells out to ffmpeg and is invoked from a blocking
+/// thread by the HAP server (`spawn_blocking`), so the synchronous signature
+/// here is intentional.
+pub struct RecorderSnapshotSource {
+    /// camera name → RTSP URL of the live restream for that camera, when the
+    /// restream is enabled. Falls back to recorded segments when absent.
+    pub live_urls: HashMap<String, String>,
+    /// `aid` (accessory id) → camera name, matching the accessory layout.
+    pub camera_by_aid: HashMap<u64, String>,
+    pub recordings_root: std::path::PathBuf,
+    pub ffmpeg_bin: String,
+}
+
+impl RecorderSnapshotSource {
+    /// Build the source for one accessory holding `cameras` (per-camera mode:
+    /// exactly one camera at aid 1). `live_base` is the restream base URL
+    /// (`rtsp://host:port`) when the restream is enabled.
+    pub fn for_accessory(
+        cameras: &[CameraConfig],
+        live_base: Option<&str>,
+        token: Option<&str>,
+        recordings_root: std::path::PathBuf,
+        ffmpeg_bin: String,
+    ) -> Self {
+        let mut live_urls = HashMap::new();
+        let mut camera_by_aid = HashMap::new();
+        for (index, camera) in cameras.iter().enumerate() {
+            camera_by_aid.insert(index as u64 + 1, camera.name.clone());
+            if let Some(base) = live_base {
+                let tier = camera
+                    .streams
+                    .first()
+                    .map(|stream| stream.tier.as_str())
+                    .unwrap_or("main");
+                let suffix = match token {
+                    Some(token) => format!("/{}/{tier}?token={token}", camera.name),
+                    None => format!("/{}/{tier}", camera.name),
+                };
+                live_urls.insert(camera.name.clone(), format!("{base}{suffix}"));
+            }
+        }
+        Self {
+            live_urls,
+            camera_by_aid,
+            recordings_root,
+            ffmpeg_bin,
+        }
+    }
+
+    fn live_url(&self, camera: &str) -> Option<&str> {
+        self.live_urls.get(camera).map(String::as_str)
+    }
+
+    /// Newest *finished* segment for a camera/tier (`.part` files are still
+    /// being written and would truncate).
+    fn newest_segment(&self, camera: &str, tier: &str) -> Option<std::path::PathBuf> {
+        let dir = newest_day_dir(&self.recordings_root, camera, tier)?;
+        let mut best: Option<(u64, std::path::PathBuf)> = None;
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("seg_") || !name.ends_with(".mp4") {
+                continue;
+            }
+            let index = name
+                .trim_start_matches("seg_")
+                .trim_end_matches(".mp4")
+                .parse::<u64>()
+                .ok()?;
+            if best.as_ref().is_none_or(|(current, _)| index >= *current) {
+                best = Some((index, entry.path()));
+            }
+        }
+        best.map(|(_, path)| path)
+    }
+
+    fn grab(&self, input: &str, seek_tail: bool, width: u16, height: u16) -> Result<Vec<u8>> {
+        let mut command = std::process::Command::new(&self.ffmpeg_bin);
+        command.args(["-hide_banner", "-loglevel", "error"]);
+        if seek_tail {
+            // Recorded segments are complete files: seek to the tail so ffmpeg
+            // does not decode the whole segment for one frame.
+            command.args(["-sseof", "-1"]);
+        }
+        command
+            .args(["-i", input])
+            .args(["-frames:v", "1"])
+            .args([
+                "-vf",
+                &format!("scale={width}:{height}:force_original_aspect_ratio=decrease"),
+            ])
+            .args(["-f", "mjpeg", "-"]);
+        let output = command
+            .output()
+            .with_context(|| format!("ffmpeg snapshot from {input}"))?;
+        if !output.status.success() || output.stdout.is_empty() {
+            bail!(
+                "ffmpeg snapshot failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output.stdout)
+    }
+}
+
+/// Newest `YYYY/MM/DD` directory under `<root>/<camera>/<tier>/`, or `None`.
+fn newest_day_dir(root: &std::path::Path, camera: &str, tier: &str) -> Option<std::path::PathBuf> {
+    let mut best: Option<std::path::PathBuf> = None;
+    let base = root.join(camera).join(tier);
+    for year in std::fs::read_dir(&base).ok()? {
+        let year = year.ok()?;
+        for month in std::fs::read_dir(year.path()).ok()? {
+            let month = month.ok()?;
+            for day in std::fs::read_dir(month.path()).ok()? {
+                let day = day.ok()?;
+                if day.path().is_dir() {
+                    best = Some(day.path());
+                }
+            }
+        }
+    }
+    best
+}
+
+impl homecore_hap::ResourceSnapshotSource for RecorderSnapshotSource {
+    fn snapshot(&self, aid: Option<u64>, width: u16, height: u16) -> Result<Vec<u8>, HapError> {
+        // In per-camera mode each accessory is its own server with exactly one
+        // camera, so an absent `aid` resolves to that one. In single mode the
+        // aid identifies which camera the tile belongs to.
+        let camera = match aid.and_then(|aid| self.camera_by_aid.get(&aid)) {
+            Some(camera) => camera.clone(),
+            None => self
+                .camera_by_aid
+                .values()
+                .next()
+                .cloned()
+                .ok_or_else(|| HapError::Protocol("snapshot: no camera mapped".into()))?,
+        };
+        // Live restream first: it has a frame within a second of now. Recording
+        // fallback only when the restream is off, because a segment can be up
+        // to `segment_secs` old.
+        if let Some(url) = self.live_url(&camera) {
+            if let Ok(jpeg) = self.grab(url, false, width, height) {
+                return Ok(jpeg);
+            }
+            debug!(camera, "snapshot: live grab failed, trying newest segment");
+        }
+        let segment = self
+            .newest_segment(&camera, "main")
+            .or_else(|| self.newest_segment(&camera, "sub"))
+            .ok_or_else(|| {
+                HapError::Protocol(format!("snapshot: no live stream or segment for {camera}"))
+            })?;
+        let segment = segment.to_string_lossy().into_owned();
+        self.grab(&segment, true, width, height)
+            .map_err(|error| HapError::Protocol(format!("snapshot {camera}: {error}")))
+    }
+}
+
 impl CharacteristicWriteSink for HapCamSink {
     fn write(&self, w: &CharacteristicWrite) -> Result<(), HapError> {
         match w.characteristic {

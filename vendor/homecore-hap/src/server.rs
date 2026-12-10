@@ -39,11 +39,14 @@ pub struct HapServerConfig {
     pub max_connections: usize,
     pub max_header_bytes: usize,
     pub max_body_bytes: usize,
+    /// Idle bound between requests on an established connection.
     pub request_timeout: Duration,
     pub shutdown_timeout: Duration,
     /// Sink invoked when a controller writes a characteristic. Returning `Ok`
     /// answers 204; `Err` answers -70402 (unable to write).
     pub write_sink: Option<Arc<dyn CharacteristicWriteSink>>,
+    /// Source for `POST /resource` camera snapshots. `None` answers 404.
+    pub snapshot_source: Option<Arc<dyn ResourceSnapshotSource>>,
 }
 
 impl Default for HapServerConfig {
@@ -53,9 +56,17 @@ impl Default for HapServerConfig {
             max_connections: 32,
             max_header_bytes: 16 * 1024,
             max_body_bytes: 64 * 1024,
-            request_timeout: Duration::from_secs(10),
+            // HAP-NodeJS pins `server.timeout = 0` and `keepAliveTimeout = 0`
+            // ("clients expect to hold connections open as long as they
+            // want") and only its housekeeping loop closes a connection after
+            // MAX_CONNECTION_IDLE_TIME = 1 h (src/lib/util/eventedhttp.ts:113,
+            // 513-514). iOS keeps the connection that carries its camera
+            // stream state open across long quiet periods, so any short idle
+            // cut-off makes it reconnect in a loop and never start a stream.
+            request_timeout: Duration::from_secs(60 * 60),
             shutdown_timeout: Duration::from_secs(5),
             write_sink: None,
+            snapshot_source: None,
         }
     }
 }
@@ -65,7 +76,6 @@ impl HapServerConfig {
         if self.max_connections == 0
             || self.max_header_bytes < 512
             || self.max_body_bytes == 0
-            || self.request_timeout.is_zero()
             || self.shutdown_timeout.is_zero()
         {
             return Err(HapError::Server(
@@ -105,6 +115,20 @@ pub struct CharacteristicWrite {
 /// into their own service calls (e.g. an MQTT publish).
 pub trait CharacteristicWriteSink: Send + Sync + 'static {
     fn write(&self, write: &CharacteristicWrite) -> Result<(), HapError>;
+}
+
+/// Serves `POST /resource` — the HAP snapshot request iOS issues to fill a
+/// camera tile before any video arrives. HAP-NodeJS answers it with
+/// `200 image/jpeg` or a HAP JSON status (src/lib/HAPServer.ts:1245-1277).
+///
+/// Returning `Err` is answered as `404 resource unavailable`, which is what a
+/// camera with no snapshot to give should do; the Home app then falls back to
+/// waiting for video. Omitting the source entirely answers 404 — also fine, but
+/// the tile shows nothing until the stream starts.
+pub trait ResourceSnapshotSource: Send + Sync + 'static {
+    /// `resource_type` is `"image"`; `aid` is the accessory the tile belongs
+    /// to (absent when the controller does not pin one). Returns JPEG bytes.
+    fn snapshot(&self, aid: Option<u64>, width: u16, height: u16) -> Result<Vec<u8>, HapError>;
 }
 
 /// Running server handle. Dropping it aborts the listener; [`shutdown`] also
@@ -240,11 +264,20 @@ async fn run_listener(
                 let discovery = discovery.clone();
                 let limits = config.clone();
                 let sink = config.write_sink.clone();
+                let snapshots = config.snapshot_source.clone();
                 connections.spawn(async move {
                     let _permit = permit;
-                    if let Err(error) =
-                        serve_connection(stream, peer, limits, bridge, pairings, discovery, sink)
-                            .await
+                    if let Err(error) = serve_connection(
+                        stream,
+                        peer,
+                        limits,
+                        bridge,
+                        pairings,
+                        discovery,
+                        sink,
+                        snapshots,
+                    )
+                    .await
                     {
                         tracing::debug!(%peer, %error, "HAP connection closed");
                     }
@@ -303,6 +336,7 @@ async fn serve_connection(
     pairings: Arc<PairingStore>,
     discovery: Arc<DiscoveryState>,
     write_sink: Option<Arc<dyn CharacteristicWriteSink>>,
+    snapshot_source: Option<Arc<dyn ResourceSnapshotSource>>,
 ) -> Result<(), HapError> {
     let mut buffer = ConnectionBuffer::default();
     let mut session = Session::new();
@@ -347,6 +381,7 @@ async fn serve_connection(
                     &discovery,
                     &mut subscriptions,
                     write_sink.as_ref(),
+                    snapshot_source.as_ref(),
                 ).await;
                 write_response(
                     &mut stream,
@@ -604,6 +639,14 @@ impl Response {
             body: serde_json::to_vec(&value).expect("JSON value serialization cannot fail"),
         }
     }
+
+    fn bytes(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type,
+            body,
+        }
+    }
 }
 
 struct DispatchResult {
@@ -636,6 +679,7 @@ async fn dispatch_request(
     discovery: &DiscoveryState,
     subscriptions: &mut HashSet<(u64, u64)>,
     write_sink: Option<&Arc<dyn CharacteristicWriteSink>>,
+    snapshot_source: Option<&Arc<dyn ResourceSnapshotSource>>,
 ) -> DispatchResult {
     let (pair_setup, pair_verify) = pair_protocols;
     tracing::debug!(
@@ -728,6 +772,9 @@ async fn dispatch_request(
             subscriptions,
             write_sink,
         )),
+        ("POST", "/resource") => {
+            DispatchResult::keep(resource_response(&request.body, snapshot_source).await)
+        }
         ("POST", "/pairings") => {
             pairings_response(&request.body, session, pairings, discovery).await
         }
@@ -999,6 +1046,51 @@ fn indexed_accessories(bridge: &HapBridge) -> Vec<(u64, ExposedAccessory)> {
         .enumerate()
         .map(|(index, accessory)| (index as u64 + base, accessory))
         .collect()
+}
+
+const HAP_JPEG: &str = "image/jpeg";
+
+/// `POST /resource` — the camera snapshot request. Body is
+/// `{"aid"?: n, "image-width": w, "image-height": h, "resource-type": "image"}`
+/// and a success answer is `200 image/jpeg` (HAP-NodeJS
+/// src/lib/HAPServer.ts:1245-1277; request shape src/types.ts:314-320).
+async fn resource_response(
+    body: &[u8],
+    snapshot_source: Option<&Arc<dyn ResourceSnapshotSource>>,
+) -> Response {
+    let Ok(request) = serde_json::from_slice::<Value>(body) else {
+        return Response::json(400, json!({"status": -70410}));
+    };
+    // HAP only defines the "image" resource today; anything else is invalid.
+    match request.get("resource-type").and_then(Value::as_str) {
+        Some("image") => {}
+        _ => return Response::json(400, json!({"status": -70410})),
+    }
+    let aid = request.get("aid").and_then(Value::as_u64);
+    let width = request
+        .get("image-width")
+        .and_then(Value::as_u64)
+        .unwrap_or(1280)
+        .clamp(1, 4096) as u16;
+    let height = request
+        .get("image-height")
+        .and_then(Value::as_u64)
+        .unwrap_or(720)
+        .clamp(1, 4096) as u16;
+
+    let Some(source) = snapshot_source else {
+        return Response::plain(404, b"no snapshot source".to_vec());
+    };
+    // Snapshot generation shells out to ffmpeg; keep it off the async worker so
+    // it cannot stall every other connection served by this runtime thread.
+    let source = source.clone();
+    let generated =
+        tokio::task::spawn_blocking(move || source.snapshot(aid, width, height)).await;
+    match generated {
+        Ok(Ok(jpeg)) => Response::bytes(200, HAP_JPEG, jpeg),
+        Ok(Err(error)) => Response::plain(404, error.to_string().into_bytes()),
+        Err(error) => Response::plain(500, error.to_string().into_bytes()),
+    }
 }
 
 fn characteristics_response(target: &str, bridge: &HapBridge) -> Response {
@@ -1438,6 +1530,7 @@ mod tests {
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
     use homecore::entity::{EntityId, State};
     use homecore::event::Context;
+    use std::sync::Mutex as StdMutex;
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn bridge() -> HapBridge {
@@ -1607,6 +1700,156 @@ mod tests {
         server.shutdown().await.unwrap();
     }
 
+    struct StubSnapshots {
+        jpeg: Vec<u8>,
+        fail: bool,
+        seen: StdMutex<Vec<(Option<u64>, u16, u16)>>,
+    }
+
+    impl ResourceSnapshotSource for StubSnapshots {
+        fn snapshot(&self, aid: Option<u64>, width: u16, height: u16) -> Result<Vec<u8>, HapError> {
+            self.seen.lock().unwrap().push((aid, width, height));
+            if self.fail {
+                return Err(HapError::Protocol("no snapshot".into()));
+            }
+            Ok(self.jpeg.clone())
+        }
+    }
+
+    async fn server_with_snapshots(
+        snapshots: Arc<dyn ResourceSnapshotSource>,
+    ) -> (HapServerHandle, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let pairings = Arc::new(
+            PairingStore::create(
+                directory.path().join("pairings.json"),
+                SetupCode::parse("518-26-003").unwrap(),
+                Some("AA:BB:CC:DD:EE:FF".into()),
+            )
+            .unwrap(),
+        );
+        let config = HapServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            request_timeout: Duration::from_secs(1),
+            shutdown_timeout: Duration::from_secs(1),
+            snapshot_source: Some(snapshots),
+            ..HapServerConfig::default()
+        };
+        let handle = start_server(config, bridge(), pairings, Arc::new(NullAdvertiser))
+            .await
+            .unwrap();
+        (handle, directory)
+    }
+
+    #[tokio::test]
+    async fn default_idle_timeout_is_one_hour_not_ten_seconds() {
+        // iOS holds the connection that carries camera stream state open across
+        // long quiet periods; a short idle cut-off makes it reconnect in a loop
+        // and never write SetupEndpoints. HAP-NodeJS keeps connections for 1 h.
+        let config = HapServerConfig::default();
+        assert_eq!(config.request_timeout, Duration::from_secs(60 * 60));
+    }
+
+    // `/resource` sits behind the authenticated-session guard (HAP requires an
+    // authenticated controller for snapshots), so these exercise the handler
+    // directly rather than through a raw unencrypted socket.
+    fn snapshot_body(aid: u64, width: u64, height: u64) -> Vec<u8> {
+        json!({
+            "aid": aid,
+            "image-width": width,
+            "image-height": height,
+            "resource-type": "image",
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn resource_request_returns_jpeg_from_snapshot_source() {
+        let snapshots = Arc::new(StubSnapshots {
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            fail: false,
+            seen: StdMutex::new(Vec::new()),
+        });
+        let observed = snapshots.clone();
+        let source: Arc<dyn ResourceSnapshotSource> = snapshots;
+        let source = Some(&source);
+        let response = resource_response(&snapshot_body(1, 640, 360), source).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/jpeg");
+        assert_eq!(response.body, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        assert_eq!(
+            observed.seen.lock().unwrap().as_slice(),
+            &[(Some(1), 640, 360)],
+            "aid and requested dimensions must reach the source"
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_request_omitting_aid_and_size_uses_defaults() {
+        let snapshots = Arc::new(StubSnapshots {
+            jpeg: vec![0xFF, 0xD8],
+            fail: false,
+            seen: StdMutex::new(Vec::new()),
+        });
+        let observed = snapshots.clone();
+        let source: Arc<dyn ResourceSnapshotSource> = snapshots;
+        let source = Some(&source);
+        let body = br#"{"resource-type":"image"}"#;
+        let response = resource_response(body, source).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            observed.seen.lock().unwrap().as_slice(),
+            &[(None, 1280, 720)],
+            "HAP always sends image size; defaults apply only if absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_request_without_source_is_not_found() {
+        // 404 is the right answer for "no snapshot available": the Home app then
+        // waits for video instead of treating the accessory as broken.
+        let response = resource_response(&snapshot_body(1, 640, 360), None).await;
+        assert_eq!(response.status, 404);
+    }
+
+    #[tokio::test]
+    async fn resource_request_rejects_non_image_type() {
+        let snapshots = Arc::new(StubSnapshots {
+            jpeg: vec![0xFF, 0xD8],
+            fail: false,
+            seen: StdMutex::new(Vec::new()),
+        });
+        let observed = snapshots.clone();
+        let source: Arc<dyn ResourceSnapshotSource> = snapshots;
+        let source = Some(&source);
+        let body = br#"{"image-width":640,"image-height":360,"resource-type":"video"}"#;
+        let response = resource_response(body, source).await;
+        // -70410 = kHAPError_InvalidValueInRequest
+        assert_eq!(response.status, 400);
+        assert!(observed.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resource_request_rejects_malformed_json() {
+        let response = resource_response(b"not json", None).await;
+        assert_eq!(response.status, 400);
+    }
+
+    #[tokio::test]
+    async fn resource_request_reports_source_failure_as_not_found() {
+        let snapshots = Arc::new(StubSnapshots {
+            jpeg: Vec::new(),
+            fail: true,
+            seen: StdMutex::new(Vec::new()),
+        });
+        let observed = snapshots.clone();
+        let source: Arc<dyn ResourceSnapshotSource> = snapshots;
+        let source = Some(&source);
+        let response = resource_response(&snapshot_body(1, 640, 360), source).await;
+        assert_eq!(response.status, 404);
+    }
+
     #[tokio::test]
     async fn pair_setup_m1_returns_real_srp_challenge() {
         let (server, _directory) = server().await;
@@ -1772,6 +2015,7 @@ mod tests {
             &discovery,
             &mut subscriptions,
             None,
+            None,
         )
         .await;
         assert_eq!(response.response.status, 200);
@@ -1791,6 +2035,7 @@ mod tests {
             &pairings,
             &discovery,
             &mut subscriptions,
+            None,
             None,
         )
         .await;
@@ -1921,6 +2166,7 @@ mod tests {
             &discovery,
             &mut subscriptions,
             Some(&sink),
+            None,
         )
         .await;
 
@@ -1985,6 +2231,7 @@ mod tests {
             &discovery,
             &mut subscriptions,
             None,
+            None,
         )
         .await;
         assert_eq!(
@@ -2011,6 +2258,7 @@ mod tests {
             &pairings,
             &discovery,
             &mut subscriptions,
+            None,
             None,
         )
         .await;

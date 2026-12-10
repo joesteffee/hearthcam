@@ -76,9 +76,7 @@ pub async fn run_homekit(
     cfg: HomekitConfig,
     hub: TapHub,
     cameras: Vec<CameraConfig>,
-    transcode: TranscodeConfig,
-    ffmpeg_bin: String,
-    data_dir: PathBuf,
+    env: MediaEnv,
     shutdown: ShutdownRx,
 ) -> Result<()> {
     let total = cameras.len();
@@ -92,10 +90,8 @@ pub async fn run_homekit(
         return Ok(());
     }
     match cfg.mode.as_str() {
-        "single" => run_single(cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown).await,
-        "per-camera" => {
-            run_per_camera(cfg, hub, cameras, transcode, ffmpeg_bin, data_dir, shutdown).await
-        }
+        "single" => run_single(cfg, hub, cameras, &env, shutdown).await,
+        "per-camera" => run_per_camera(cfg, hub, cameras, &env, shutdown).await,
         other => bail!("homekit.mode must be \"single\" or \"per-camera\", got {other:?}"),
     }
 }
@@ -124,18 +120,50 @@ fn build_advertiser(cfg: &HomekitConfig, instance: &str) -> Result<Arc<dyn MdnsA
     }
 }
 
+/// Immutable per-run environment shared by the accessory builders and the
+/// media pump: which ffmpeg to run, where state and recordings live, and how
+/// to reach our own restream for snapshots.
+#[derive(Clone)]
+pub struct MediaEnv {
+    pub ffmpeg_bin: String,
+    pub data_dir: PathBuf,
+    pub restream: crate::config::RestreamConfig,
+    pub recordings_root: PathBuf,
+    pub transcode: TranscodeConfig,
+}
+
+/// Everything that identifies one accessory: its mDNS instance, port, pairing
+/// store, entity id, and the services/cameras it exposes.
+pub(crate) struct AccessorySpec {
+    instance: String,
+    port: u16,
+    pairings_path: PathBuf,
+    entity: String,
+    services: Vec<HapService>,
+    cameras: Vec<CameraConfig>,
+}
+
 /// One accessory (either mode): pairing store, bridge, camera services, sink,
 /// server. Returns the running handle.
 async fn bring_up(
-    instance: &str,
-    port: u16,
-    pairings_path: PathBuf,
-    entity: &str,
-    services: Vec<HapService>,
-    cameras: Vec<CameraConfig>,
+    spec: AccessorySpec,
     cfg: &HomekitConfig,
     sessions: hapcam::SharedSessions,
+    env: &MediaEnv,
 ) -> Result<HapServerHandle> {
+    let AccessorySpec {
+        instance,
+        port,
+        pairings_path,
+        entity,
+        services,
+        cameras,
+    } = spec;
+    let instance = instance.as_str();
+    let entity = entity.as_str();
+    let recordings_root = env.recordings_root.clone();
+    let ffmpeg_bin = env.ffmpeg_bin.as_str();
+    let restream = &env.restream;
     std::fs::create_dir_all(pairings_path.parent().context("pairings dir")?)
         .context("create pairing store dir")?;
     let PairingStoreProvisioning { store, setup_code } =
@@ -204,9 +232,23 @@ async fn bring_up(
         &services,
         &cameras,
     ));
+    // Snapshot source for `POST /resource`: the Home app fills a camera tile
+    // with a still before any video arrives, and shows "No Response" when the
+    // request 404s. Prefer the live restream (a frame within ~1 s) over the
+    // newest recorded segment (up to `segment_secs` stale).
+    let live_base = restream.enabled.then(|| format!("rtsp://127.0.0.1:{}", restream.port));
+    let snapshot = Arc::new(hapcam::RecorderSnapshotSource::for_accessory(
+        &cameras,
+        live_base.as_deref(),
+        restream.token.as_deref(),
+        recordings_root,
+        ffmpeg_bin.to_owned(),
+    ));
+
     let config = HapServerConfig {
         bind_addr: std::net::SocketAddr::from(([0, 0, 0, 0], port)),
         write_sink: Some(sink),
+        snapshot_source: Some(snapshot),
         ..Default::default()
     };
     let handle = start_server(config, bridge, Arc::new(store), advertiser)
@@ -221,9 +263,7 @@ async fn run_single(
     cfg: HomekitConfig,
     hub: TapHub,
     cameras: Vec<CameraConfig>,
-    transcode: TranscodeConfig,
-    ffmpeg_bin: String,
-    data_dir: PathBuf,
+    env: &MediaEnv,
     mut shutdown: ShutdownRx,
 ) -> Result<()> {
     let mut cameras = cameras;
@@ -244,14 +284,17 @@ async fn run_single(
     }
     let sessions = hapcam::new_shared_sessions();
     let handle = bring_up(
-        "hearthcam",
-        cfg.port,
-        data_dir.join("homekit").join("pairings.json"),
-        "hearthcam.camera",
-        services,
-        cameras.clone(),
+        AccessorySpec {
+            instance: "hearthcam".into(),
+            port: cfg.port,
+            pairings_path: env.data_dir.join("homekit").join("pairings.json"),
+            entity: "hearthcam.camera".into(),
+            services,
+            cameras: cameras.clone(),
+        },
         &cfg,
         sessions.clone(),
+        env,
     )
     .await?;
 
@@ -259,8 +302,8 @@ async fn run_single(
         hub,
         sessions,
         cameras,
-        transcode,
-        ffmpeg_bin,
+        env.transcode.clone(),
+        env.ffmpeg_bin.clone(),
         shutdown.resubscribe(),
     ));
     let _ = shutdown.recv().await;
@@ -279,9 +322,7 @@ async fn run_per_camera(
     cfg: HomekitConfig,
     hub: TapHub,
     cameras: Vec<CameraConfig>,
-    transcode: TranscodeConfig,
-    ffmpeg_bin: String,
-    data_dir: PathBuf,
+    env: &MediaEnv,
     mut shutdown: ShutdownRx,
 ) -> Result<()> {
     let sessions = hapcam::new_shared_sessions();
@@ -297,16 +338,20 @@ async fn run_per_camera(
         // 0x110 camera service + 0x112 Microphone service (required Mute).
         let services = vec![hapcam::camera_service(cam), hapcam::microphone_service()];
         let handle = bring_up(
-            &instance,
-            port,
-            data_dir
-                .join("homekit")
-                .join(format!("pairings-{slug}.json")),
-            &format!("hearthcam.{slug}"),
-            services,
-            vec![cam.clone()],
+            AccessorySpec {
+                instance,
+                port,
+                pairings_path: env
+                    .data_dir
+                    .join("homekit")
+                    .join(format!("pairings-{slug}.json")),
+                entity: format!("hearthcam.{slug}"),
+                services,
+                cameras: vec![cam.clone()],
+            },
             &cfg,
             sessions.clone(),
+            env,
         )
         .await?;
         exposed.push(cam.name.clone());
@@ -318,8 +363,8 @@ async fn run_per_camera(
         hub,
         sessions,
         cameras,
-        transcode,
-        ffmpeg_bin,
+        env.transcode.clone(),
+        env.ffmpeg_bin.clone(),
         shutdown.resubscribe(),
     ));
     let _ = shutdown.recv().await;
