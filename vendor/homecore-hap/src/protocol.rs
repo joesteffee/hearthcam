@@ -85,8 +85,14 @@ impl Tlv8 {
     }
 }
 
-/// Encode ordered TLV8 items, including repeated items separated by a
-/// zero-length `Separator` for `/pairings` list responses.
+/// Encode ordered TLV8 items. Values longer than 255 bytes are split into
+/// 255-byte fragments of the same type (HAP requires that a long value be
+/// fragmented rather than overflow the one-byte length).
+///
+/// A repeated item of the SAME type is NOT a fragment — it is a separate list
+/// entry and HAP requires a zero-type zero-length TLV (`00 00`) between
+/// entries (`EMPTY_TLV_TYPE` in HAP-NodeJS `tlv.encode`). Use
+/// [`encode_list_items`] for lists; this function concatenates fragments.
 pub fn encode_items<'a>(items: impl IntoIterator<Item = (u8, &'a [u8])>) -> Vec<u8> {
     let mut encoded = Vec::new();
     for (kind, value) in items {
@@ -99,6 +105,36 @@ pub fn encode_items<'a>(items: impl IntoIterator<Item = (u8, &'a [u8])>) -> Vec<
             encoded.push(chunk.len() as u8);
             encoded.extend_from_slice(chunk);
         }
+    }
+    encoded
+}
+
+/// Encode a TLV8 LIST: each item is a separate entry of `kind`, and HAP
+/// requires a `00 00` separator between consecutive entries (HAP-NodeJS
+/// `tlv.encode(type, array)` pushes `[EMPTY_TLV_TYPE, 0]` before every entry
+/// but the first). Sending repeated entries back-to-back without the
+/// separator makes the controller treat the whole characteristic as invalid —
+/// this was a root cause of the Home app never starting a camera stream.
+pub fn encode_list_items<'a>(kind: u8, entries: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    let mut first = true;
+    for entry in entries {
+        if !first {
+            encoded.extend_from_slice(&[0, 0]);
+        }
+        first = false;
+        if entry.is_empty() {
+            encoded.extend_from_slice(&[kind, 0]);
+            continue;
+        }
+        for chunk in entry.chunks(u8::MAX as usize) {
+            encoded.push(kind);
+            encoded.push(chunk.len() as u8);
+            encoded.extend_from_slice(chunk);
+        }
+    }
+    if first {
+        encoded.extend_from_slice(&[kind, 0]);
     }
     encoded
 }

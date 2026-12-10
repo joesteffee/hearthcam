@@ -115,11 +115,22 @@ pub enum HapCharacteristic {
     /// hearthcam: `Mute` (0x11A, bool, pr+pw+ev) — required by the HAP
     /// `Microphone` service (0x112) for listen-in audio.
     Mute,
-    /// hearthcam: `Active` (0xB0, bool, pr+pw) — optional on
+    /// hearthcam: `Volume` (0x119, uint8 0-100, pr+pw+ev) — the other
+    /// characteristic HAP-NodeJS always adds to the Microphone service.
+    Volume,
+    /// hearthcam: `Active` (0xB0, **uint8**, pr+pw+ev) — optional on
     /// CameraRTPStreamManagement (0x110) but set by every reference
     /// implementation (HAP-NodeJS `constructService`), and HAP-NodeJS gates
-    /// stream setup on it (`streamingIsDisabled`). Sent as `true`.
+    /// stream setup on it (`streamingIsDisabled`).
+    ///
+    /// The format is uint8, not bool: HAP-NodeJS `Characteristic.Active`
+    /// declares `format: "uint8"`, and a bool-typed B0 makes the controller
+    /// reject the characteristic.
     Active,
+    /// hearthcam: `Identify` (0x14, bool, pw) — required by
+    /// `AccessoryInformation` (0x3E). HAP-NodeJS declares six required
+    /// characteristics there and iOS validates the set.
+    Identify,
 }
 
 /// Typed value carried by a HAP characteristic update.

@@ -927,7 +927,7 @@ fn accessories_json(bridge: &HapBridge) -> Value {
             let mut characteristics = Vec::new();
             for (index, (kind, value)) in service.characteristics.iter().enumerate() {
                 let mut characteristic = json!({
-                    "iid": 8 + 8 * s as u64 + index as u64,
+                    "iid": 9 + 8 * s as u64 + index as u64,
                     "type": characteristic_type(*kind),
                     "perms": characteristic_perms(*kind, value),
                     "format": characteristic_format(value),
@@ -944,7 +944,7 @@ fn accessories_json(bridge: &HapBridge) -> Value {
                 characteristics.push(characteristic);
             }
             services.push(json!({
-                "iid": 7 + 8 * s as u64,
+                "iid": 8 + 8 * s as u64,
                 "type": service_type(service.kind),
                 "primary": s == 0,
                 "characteristics": characteristics,
@@ -967,17 +967,17 @@ fn locate_characteristic(
     accessory: &ExposedAccessory,
     iid: u64,
 ) -> Option<(usize, HapCharacteristic)> {
-    if iid < 8 {
+    if iid < 9 {
         return None;
     }
     if accessory.services.len() <= 1 {
         return accessory
             .services
             .first()
-            .and_then(|service| service.characteristics.get((iid - 8) as usize))
+            .and_then(|service| service.characteristics.get((iid - 9) as usize))
             .map(|(kind, _)| (0, *kind));
     }
-    let offset = iid - 8;
+    let offset = iid - 9;
     let s = (offset / 8) as usize;
     let j = (offset % 8) as usize;
     let service = accessory.services.get(s)?;
@@ -985,20 +985,22 @@ fn locate_characteristic(
     Some((s, *kind))
 }
 
+/// The legacy non-standalone bridge stub's `AccessoryInformation`. Delegates so
+/// both layouts carry the same six required characteristics (`Identify`
+/// included) and the same iid numbering.
 fn accessory_information(iid: u64, name: &str) -> Value {
-    json!({
-        "iid": iid,
-        "type": "3E",
-        "characteristics": [
-            {"iid": iid + 1, "type": "23", "perms": ["pr"], "format": "string", "value": name},
-            {"iid": iid + 2, "type": "20", "perms": ["pr"], "format": "string", "value": "HOMECORE"},
-            {"iid": iid + 3, "type": "21", "perms": ["pr"], "format": "string", "value": "HOMECORE Camera"},
-            {"iid": iid + 4, "type": "30", "perms": ["pr"], "format": "string", "value": name},
-            {"iid": iid + 5, "type": "52", "perms": ["pr"], "format": "string", "value": env!("CARGO_PKG_VERSION")}
-        ]
-    })
+    accessory_information_for_type(iid, name, HapAccessoryType::Camera)
 }
 
+/// `AccessoryInformation` (0x3E) for one accessory.
+///
+/// HAP-NodeJS `Service.AccessoryInformation` declares SIX required
+/// characteristics and iOS validates the set, so `Identify` (0x14) must be
+/// present. Layout (service iid 1):
+/// 2 = Identify (bool, pw), 3 = Manufacturer (20), 4 = Model (21),
+/// 5 = Name (23), 6 = SerialNumber (30), 7 = FirmwareRevision (52).
+/// Service *s* then starts at iid `8 + 8s` and characteristic *j* of that
+/// service at `9 + 8s + j` — see [`SERVICE_IID_BASE`].
 fn accessory_information_for_type(iid: u64, name: &str, kind: HapAccessoryType) -> Value {
     let model = match kind {
         HapAccessoryType::Camera => "HOMECORE Camera",
@@ -1008,11 +1010,12 @@ fn accessory_information_for_type(iid: u64, name: &str, kind: HapAccessoryType) 
         "iid": iid,
         "type": "3E",
         "characteristics": [
-            {"iid": iid + 1, "type": "23", "perms": ["pr"], "format": "string", "value": name},
+            {"iid": iid + 1, "type": "14", "perms": ["pw"], "format": "bool", "value": false},
             {"iid": iid + 2, "type": "20", "perms": ["pr"], "format": "string", "value": "HOMECORE"},
             {"iid": iid + 3, "type": "21", "perms": ["pr"], "format": "string", "value": model},
-            {"iid": iid + 4, "type": "30", "perms": ["pr"], "format": "string", "value": name},
-            {"iid": iid + 5, "type": "52", "perms": ["pr"], "format": "string", "value": env!("CARGO_PKG_VERSION")}
+            {"iid": iid + 4, "type": "23", "perms": ["pr"], "format": "string", "value": name},
+            {"iid": iid + 5, "type": "30", "perms": ["pr"], "format": "string", "value": name},
+            {"iid": iid + 6, "type": "52", "perms": ["pr"], "format": "string", "value": env!("CARGO_PKG_VERSION")}
         ]
     })
 }
@@ -1026,11 +1029,12 @@ fn accessory_information_value(iid: u64, name: &str, kind: HapAccessoryType) -> 
         _ => "HOMECORE HAP Bridge",
     };
     Some(match iid {
-        2 => json!(name),
+        2 => json!(false), // Identify
         3 => json!("HOMECORE"),
         4 => json!(model),
         5 => json!(name),
-        6 => json!(env!("CARGO_PKG_VERSION")),
+        6 => json!(name), // SerialNumber
+        7 => json!(env!("CARGO_PKG_VERSION")),
         _ => return None,
     })
 }
@@ -1210,7 +1214,7 @@ fn characteristics_write_response(
         else {
             // hearthcam: the bare aid-1 bridge stub in non-standalone mode is
             // pure AccessoryInformation — read-only, not "unknown iid".
-            if aid == 1 && !bridge.standalone() && (2..=6).contains(&iid) {
+            if aid == 1 && !bridge.standalone() && (2..=7).contains(&iid) {
                 statuses.push(json!({"aid": aid, "iid": iid, "status": -70404}));
                 continue;
             }
@@ -1220,7 +1224,7 @@ fn characteristics_write_response(
         // hearthcam: AccessoryInformation characteristics (iids 2..=6 of
         // service 1) are read-only — refuse writes with -70404 instead of
         // falling through to the service-list lookup's -70409.
-        if (2..=6).contains(&iid) {
+        if (2..=7).contains(&iid) {
             statuses.push(json!({"aid": aid, "iid": iid, "status": -70404}));
             continue;
         }
@@ -1402,8 +1406,12 @@ fn is_writable(kind: HapCharacteristic) -> bool {
             // hearthcam: camera stream setup writes land in the sink.
             | HapCharacteristic::SelectedRTPStreamConfiguration
             | HapCharacteristic::SetupEndpoints
-            // hearthcam: Microphone Mute (0x11A) is writable per HAP.
+            // hearthcam: Microphone Mute (0x11A) and Volume (0x119) are
+            // writable per HAP; both accepted as logged no-ops.
             | HapCharacteristic::Mute
+            | HapCharacteristic::Volume
+            // hearthcam: AccessoryInformation Identify (0x14) is write-only.
+            | HapCharacteristic::Identify
             // hearthcam: camera `Active` (0xB0) is writable (adminOnlyAccess
             // in HAP-NodeJS); accepted as a logged no-op.
             | HapCharacteristic::Active
@@ -1413,7 +1421,8 @@ fn is_writable(kind: HapCharacteristic) -> bool {
 /// `(minValue, maxValue, minStep)` for the writable numeric characteristics.
 fn characteristic_limits(kind: HapCharacteristic) -> Option<(u64, u64, u64)> {
     match kind {
-        HapCharacteristic::Brightness => Some((0, 100, 1)),
+        HapCharacteristic::Brightness | HapCharacteristic::Volume => Some((0, 100, 1)),
+        HapCharacteristic::Active => Some((0, 1, 1)),
         HapCharacteristic::TargetDoorState | HapCharacteristic::LockTargetState => {
             Some((0, 1, 1))
         }
@@ -1479,8 +1488,12 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::StreamingStatus => "120",
         // hearthcam: Microphone (0x112) service characteristic.
         HapCharacteristic::Mute => "11A",
-        // hearthcam: optional camera `Active` (0xB0).
+        // hearthcam: Microphone `Volume` (0x119, uint8 percentage).
+        HapCharacteristic::Volume => "119",
+        // hearthcam: optional camera `Active` (0xB0, uint8).
         HapCharacteristic::Active => "B0",
+        // hearthcam: AccessoryInformation `Identify` (0x14).
+        HapCharacteristic::Identify => "14",
     }
 }
 
@@ -2336,10 +2349,13 @@ mod tests {
                     },
                     HapService {
                         kind: HapAccessoryType::Microphone,
-                        characteristics: vec![(
-                            HapCharacteristic::Mute,
-                            HapCharacteristicValue::Bool(false),
-                        )],
+                        characteristics: vec![
+                            (
+                                HapCharacteristic::Mute,
+                                HapCharacteristicValue::Bool(false),
+                            ),
+                            (HapCharacteristic::Volume, HapCharacteristicValue::UInt8(100)),
+                        ],
                     },
                 ],
             )
@@ -2351,46 +2367,51 @@ mod tests {
         assert_eq!(accessories.len(), 1);
         assert_eq!(accessories[0]["aid"], json!(1));
         let services = accessories[0]["services"].as_array().unwrap();
-        // Service 0: AccessoryInformation (3E) at iid 1, chars at 2..=6.
+        // Service 0: AccessoryInformation (3E) at iid 1, chars at 2..=7.
+        // Six characteristics is the HAP-NodeJS required set — Identify must
+        // be present or iOS rejects the accessory definition.
         assert_eq!(services[0]["type"], json!("3E"));
         assert_eq!(services[0]["iid"], json!(1));
         let ai_chars = services[0]["characteristics"].as_array().unwrap();
-        assert_eq!(ai_chars.len(), 5);
+        assert_eq!(ai_chars.len(), 6);
         let ai_iids: Vec<u64> = ai_chars
             .iter()
             .map(|c| c["iid"].as_u64().unwrap())
             .collect();
-        assert_eq!(ai_iids, vec![2, 3, 4, 5, 6]);
-        // Camera service (110) at iid 7 with its six characteristics at 8..=13.
+        assert_eq!(ai_iids, vec![2, 3, 4, 5, 6, 7]);
+        assert_eq!(ai_chars[0]["type"], json!("14"));
+        assert_eq!(ai_chars[0]["format"], json!("bool"));
+        // Camera service (110) at iid 8 with its six characteristics at 9..=14.
         let camera = services
             .iter()
             .find(|s| s["type"] == json!("110"))
             .expect("camera service present");
-        assert_eq!(camera["iid"], json!(7));
+        assert_eq!(camera["iid"], json!(8));
         let cam_chars = camera["characteristics"].as_array().unwrap();
         assert_eq!(cam_chars.len(), 6);
         let cam_iids: Vec<u64> = cam_chars
             .iter()
             .map(|c| c["iid"].as_u64().unwrap())
             .collect();
-        assert_eq!(cam_iids, vec![8, 9, 10, 11, 12, 13]);
-        // Microphone service (112) with the Mute characteristic (11A).
+        assert_eq!(cam_iids, vec![9, 10, 11, 12, 13, 14]);
+        // Microphone service (112) with Mute (11A) and Volume (119).
         let mic = services
             .iter()
             .find(|s| s["type"] == json!("112"))
             .expect("microphone service present");
         let mic_chars = mic["characteristics"].as_array().unwrap();
-        assert_eq!(mic_chars.len(), 1);
+        assert_eq!(mic_chars.len(), 2);
         assert_eq!(mic_chars[0]["type"], json!("11A"));
+        assert_eq!(mic_chars[1]["type"], json!("119"));
 
-        // AccessoryInformation reads now resolve: iid 6 (Firmware Revision)
+        // AccessoryInformation reads now resolve: iid 7 (Firmware Revision)
         // returns a value, not -70409.
-        let response = characteristics_response("/characteristics?id=1.6", &bridge);
+        let response = characteristics_response("/characteristics?id=1.7", &bridge);
         assert_eq!(response.status, 207);
         let parsed: Value = serde_json::from_slice(&response.body).unwrap();
         let entry = &parsed["characteristics"][0];
         assert_eq!(entry["aid"], json!(1));
-        assert_eq!(entry["iid"], json!(6));
+        assert_eq!(entry["iid"], json!(7));
         assert!(entry.get("status").is_none(), "must not carry a status");
         assert!(
             entry["value"].is_string(),

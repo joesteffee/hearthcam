@@ -197,7 +197,8 @@ pub fn camera_service(_camera: &CameraConfig) -> HapService {
             // while it is false, so advertise it rather than omit it.
             (
                 HapCharacteristic::Active,
-                HapCharacteristicValue::Bool(true),
+                // HAP-NodeJS `Characteristic.Active` is uint8 0/1, not bool.
+                HapCharacteristicValue::UInt8(1),
             ),
         ],
     }
@@ -212,7 +213,12 @@ pub fn camera_service(_camera: &CameraConfig) -> HapService {
 pub fn microphone_service() -> HapService {
     HapService {
         kind: HapAccessoryType::Microphone,
-        characteristics: vec![(HapCharacteristic::Mute, HapCharacteristicValue::Bool(false))],
+        // HAP-NodeJS `CameraController.constructServices` always adds both
+        // Mute and Volume to the Microphone service.
+        characteristics: vec![
+            (HapCharacteristic::Mute, HapCharacteristicValue::Bool(false)),
+            (HapCharacteristic::Volume, HapCharacteristicValue::UInt8(100)),
+        ],
     }
 }
 

@@ -6,7 +6,7 @@
 //   * homebridge-camera-ffmpeg streamingDelegate.ts (SRTP + PT negotiation)
 //   * HAP spec R6/R7 (camera services), RFC 3640 (audio AU framing)
 use crate::error::HapError;
-use crate::protocol::{encode_items, Tlv8};
+use crate::protocol::{encode_items, encode_list_items, Tlv8};
 
 /// HAP Camera RTP Stream Management service UUID (0x110).
 /// HAP-NodeJS ServiceDefinitions.ts: `CameraRTPStreamManagement =
@@ -137,38 +137,68 @@ pub struct VideoCodecConfiguration {
 
 impl VideoCodecConfiguration {
     /// Encode as a TLV8 blob (tags 1..=4).
+    ///
+    /// Profiles, levels, attributes and RTP params are HAP TLV **lists**: each
+    /// element is its own item of the same type with a `00 00` separator
+    /// between elements (HAP-NodeJS `tlv.encode(type, array)`). Concatenating
+    /// them into one item — which this used to do — produces a blob the
+    /// controller cannot parse, and iOS then silently refuses to open a stream.
     pub fn encode(&self) -> Vec<u8> {
-        let mut params = Tlv8::default();
-        if !self.profile_ids.is_empty() {
-            params.insert(1, self.profile_ids.clone());
+        // CodecParameters (tag 2) is itself a TLV: profile list, level list,
+        // then the single PacketizationMode. HAP puts a `00 00` separator
+        // between entries of the SAME type only — never between different
+        // types (HAP-NodeJS `tlv.encode(type, array)`).
+        let profile_items: Vec<[u8; 1]> = self.profile_ids.iter().map(|p| [*p]).collect();
+        let level_items: Vec<[u8; 1]> = self.levels.iter().map(|l| [*l]).collect();
+        let mut params = Vec::new();
+        params.extend_from_slice(&encode_list_items(
+            1,
+            profile_items.iter().map(|p| p.as_slice()),
+        ));
+        params.extend_from_slice(&encode_list_items(
+            2,
+            level_items.iter().map(|l| l.as_slice()),
+        ));
+        // PacketizationMode: non-interleaved only.
+        params.extend_from_slice(&[3, 1, 0]);
+        // Attributes (tag 3) — one item per (width, height, framerate).
+        // ImageWidth/ImageHeight are 16-bit LITTLE-endian per HAP
+        // (HAP-NodeJS `writeUInt16LE`, HAP-python `struct.pack("<H", …)`).
+        // Encoding them big-endian makes iOS read 1920 as 32775 and reject the
+        // whole supported-video configuration (2026-12-10).
+        let attributes: Vec<Vec<u8>> = self
+            .attributes
+            .iter()
+            .map(|(w, h, f)| {
+                let mut t = Tlv8::default();
+                t.insert(1, w.to_le_bytes());
+                t.insert(2, h.to_le_bytes());
+                t.insert(3, vec![*f]);
+                t.encode()
+            })
+            .collect();
+        // RTP params (tag 4) — one item each.
+        let rtp: Vec<Vec<u8>> = self.rtp_params.iter().map(|p| p.encode()).collect();
+
+        // Outer level: build the byte stream directly so the attribute and RTP
+        // param lists are appended as raw TLV items (wrapping them again
+        // through `items` would nest a second tag 3/4 header inside the
+        // first). Tags 1/2/3/4 are all DIFFERENT types, so no separator is
+        // needed between them.
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&[1, 1, self.codec_type]);
+        encoded.extend_from_slice(&[2, params.len() as u8]);
+        encoded.extend_from_slice(&params);
+        if !attributes.is_empty() {
+            encoded.extend_from_slice(&encode_list_items(
+                3,
+                attributes.iter().map(|b| b.as_slice()),
+            ));
         }
-        if !self.levels.is_empty() {
-            params.insert(2, self.levels.clone());
+        if !rtp.is_empty() {
+            encoded.extend_from_slice(&encode_list_items(4, rtp.iter().map(|b| b.as_slice())));
         }
-        params.insert(3, vec![0u8]); // PacketizationMode: non-interleaved only
-        // hearthcam: go2rtc marshals []Attribute / []RTPParams as REPEATED
-        // TLV items (one per struct element), not one concatenated blob.
-        let mut items: Vec<(u8, Vec<u8>)> = vec![
-            (1, vec![self.codec_type]),
-            (2, params.encode()),
-        ];
-        for (w, h, f) in &self.attributes {
-            // ImageWidth/ImageHeight are 16-bit LITTLE-endian per HAP
-            // (HAP-NodeJS `writeUInt16LE`, HAP-python `struct.pack("<H", …)`).
-            // Encoding them big-endian makes iOS read 1920 as 32775 and
-            // reject the whole supported-video configuration, so it never
-            // writes SetupEndpoints and the camera tile stays "loading"
-            // (2026-12-10).
-            let mut t = Tlv8::default();
-            t.insert(1, w.to_le_bytes());
-            t.insert(2, h.to_le_bytes());
-            t.insert(3, vec![*f]);
-            items.push((3, t.encode()));
-        }
-        for p in &self.rtp_params {
-            items.push((4, p.encode()));
-        }
-        encode_items(items.iter().map(|(k, v)| (*k, v.as_slice())))
+        encoded
     }
 
     /// Parse a TLV8 blob (tags 1..=4; RTP params optional for supported-list
@@ -242,18 +272,27 @@ pub struct AudioCodecConfiguration {
 
 impl AudioCodecConfiguration {
     pub fn encode(&self) -> Vec<u8> {
+        // CodecParameters carries CHANNEL, BIT_RATE and SAMPLE_RATE only.
+        // PACKET_TIME (tag 4) belongs to the SELECTED audio codec parameters
+        // in 0x117, never to the supported list — HAP-NodeJS
+        // (`AudioCodecParametersTypes.PACKET_TIME`: "only present in selected
+        // audio codec parameters tlv") and HAP-python both omit it here, and
+        // iOS rejects a supported-audio configuration that carries it.
         let mut params = Tlv8::default();
         params.insert(1, vec![self.channels]);
         params.insert(2, vec![0u8]); // BitrateMode: variable
         params.insert(3, vec![self.sample_rate]);
-        params.insert(4, vec![self.rtp_time_ms]);
-        // hearthcam: repeated tag-3 items, one per RTPParams struct.
         let mut items: Vec<(u8, Vec<u8>)> = vec![
             (1, vec![self.codec_type]),
             (2, params.encode()),
         ];
-        for p in &self.rtp_params {
-            items.push((3, p.encode()));
+        // RTPParams (tag 3) is a list: separate entries need `00 00` between.
+        if !self.rtp_params.is_empty() {
+            let encoded: Vec<Vec<u8>> = self.rtp_params.iter().map(|p| p.encode()).collect();
+            items.push((
+                3,
+                encode_list_items(3, encoded.iter().map(|b| b.as_slice())),
+            ));
         }
         encode_items(items.iter().map(|(k, v)| (*k, v.as_slice())))
     }
@@ -461,20 +500,19 @@ pub fn parse_setup_endpoints_response(blob: &[u8]) -> Result<(String, u32, u32),
 /// Encode 0x114 SupportedVideoStreamConfiguration: one TLV entry per codec
 /// configuration under tag 1 (go2rtc ch114).
 pub fn encode_supported_video(configs: &[VideoCodecConfiguration]) -> Vec<u8> {
-    // hearthcam: one repeated tag-1 item per codec configuration (go2rtc
-    // `Codecs []VideoCodecConfiguration tlv8:"1"` marshalling).
+    // Tag 1 is a list of codec configurations: `00 00` between entries.
     let blobs: Vec<Vec<u8>> = configs.iter().map(|c| c.encode()).collect();
-    encode_items(blobs.iter().map(|b| (1u8, b.as_slice())))
+    encode_list_items(1, blobs.iter().map(|b| b.as_slice()))
 }
 
 /// Encode 0x115 SupportedAudioStreamConfiguration: tag 1 = codec
 /// configurations, tag 2 = ComfortNoiseSupport (0 = none).
 pub fn encode_supported_audio(configs: &[AudioCodecConfiguration], comfort_noise_support: u8) -> Vec<u8> {
-    // hearthcam: repeated tag-1 items + trailing tag-2 comfort-noise byte.
+    // Tag 1 is a list (separate entries need `00 00`); tag 2 follows it.
     let blobs: Vec<Vec<u8>> = configs.iter().map(|c| c.encode()).collect();
-    let mut items: Vec<(u8, Vec<u8>)> = blobs.iter().map(|b| (1u8, b.clone())).collect();
-    items.push((2, vec![comfort_noise_support]));
-    encode_items(items.iter().map(|(k, v)| (*k, v.as_slice())))
+    let mut encoded = encode_list_items(1, blobs.iter().map(|b| b.as_slice()));
+    encoded.extend_from_slice(&[2, 1, comfort_noise_support]);
+    encoded
 }
 
 /// Encode 0x116 SupportedRTPConfiguration: tag 2 = list of crypto suite

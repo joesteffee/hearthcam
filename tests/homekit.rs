@@ -253,8 +253,9 @@ fn camera_service_exposes_the_seven_stream_management_characteristics() {
         HapCharacteristicValue::Raw(ref v) if v == &camera::encode_streaming_status(STREAMING_STATUS_AVAILABLE)
     ));
     // `Active` (0xB0) is optional per HAP but every reference implementation
-    // sends it `true`; HAP-NodeJS refuses stream setup while it is false.
-    assert!(matches!(values[6], HapCharacteristicValue::Bool(true)));
+    // sends it `1`; HAP-NodeJS refuses stream setup while it is 0. Its HAP
+    // format is uint8, not bool.
+    assert!(matches!(values[6], HapCharacteristicValue::UInt8(1)));
 }
 
 #[test]
@@ -283,15 +284,17 @@ fn service_camera_map_skips_interleaved_microphone_services() {
 }
 
 #[test]
-fn microphone_service_has_one_mute_characteristic() {
-    // hearthcam: the HAP Microphone service (0x112) requires exactly one
-    // characteristic — Mute (0x11A, bool).
+fn microphone_service_has_mute_and_volume() {
+    // hearthcam: HAP-NodeJS `CameraController.constructServices` adds both
+    // Mute (0x11A, bool) and Volume (0x119, uint8 0-100) to the Microphone
+    // service (0x112), and iOS expects that pair for listen-in audio.
     let svc = microphone_service();
     assert_eq!(svc.kind, HapAccessoryType::Microphone);
-    assert_eq!(svc.characteristics.len(), 1);
-    let (kind, value) = &svc.characteristics[0];
-    assert_eq!(*kind, HapCharacteristic::Mute);
-    assert_eq!(*value, HapCharacteristicValue::Bool(false));
+    assert_eq!(svc.characteristics.len(), 2);
+    assert_eq!(svc.characteristics[0].0, HapCharacteristic::Mute);
+    assert_eq!(svc.characteristics[0].1, HapCharacteristicValue::Bool(false));
+    assert_eq!(svc.characteristics[1].0, HapCharacteristic::Volume);
+    assert_eq!(svc.characteristics[1].1, HapCharacteristicValue::UInt8(100));
 }
 
 #[test]
