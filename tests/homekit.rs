@@ -8,7 +8,7 @@
 use hearthcam::config::{CameraConfig, StreamConfig};
 use hearthcam::homekit::{
     aac_au_to_rtp_payload, annexb_split, avcc_to_annexb, camera_service, camera_slug,
-    encode_selected_suspend, encode_setup_endpoints_error, microphone_service, needs_transcode,
+    microphone_service, needs_transcode,
     next_free_ts, protocol_information_service, rtp_ts, select_cameras, select_encoder,
     service_camera_map, transcode_args,
     AUDIO_CLOCK, MAX_AU_NALS, MAX_CAMERAS_PER_ACCESSORY, VIDEO_CLOCK,
@@ -234,19 +234,18 @@ fn camera_service_exposes_the_seven_stream_management_characteristics() {
             HapCharacteristic::Active,                            // 0xB0 (optional)
         ]
     );
-    // Initial values must be the HAP-NodeJS placeholders, not empty blobs:
-    // 0x117 = SESSION_CONTROL{SUSPEND_SESSION}, 0x118 = {STATUS: ERROR},
-    // 0x120 = AVAILABLE (0). An empty 0x118 is unparseable TLV and stalls
-    // stream setup — that was one of the "stuck on loading" causes.
+    // 0x117 / 0x118 are empty at rest (go2rtc parity — the only bridge iOS
+    // is proven to pair with); 0x120 = AVAILABLE (0). The streaming handlers
+    // parse the controller's incoming writes, never the at-rest seed.
     let values: Vec<&HapCharacteristicValue> = svc.characteristics.iter().map(|(_, v)| v).collect();
     assert!(
-        matches!(values[3], HapCharacteristicValue::Raw(v) if v == &encode_selected_suspend()),
-        "0x117 must seed SESSION_CONTROL/SUSPEND, got {:?}",
+        matches!(values[3], HapCharacteristicValue::Raw(v) if v.is_empty()),
+        "0x117 must seed empty, got {:?}",
         values[3]
     );
     assert!(
-        matches!(values[4], HapCharacteristicValue::Raw(v) if v == &encode_setup_endpoints_error()),
-        "0x118 must seed STATUS=ERROR, got {:?}",
+        matches!(values[4], HapCharacteristicValue::Raw(v) if v.is_empty()),
+        "0x118 must seed empty, got {:?}",
         values[4]
     );
     assert!(matches!(
@@ -618,7 +617,7 @@ fn accessories_json_matches_a_reference_camera_shape() {
     assert_eq!(ai, vec!["14", "20", "21", "23", "30", "52"]);
 
     // Camera service: the seven stream-management characteristics, with
-    // 0x118 seeded as STATUS=ERROR and 0x117 as SUSPEND and B0 as uint8.
+    // 0x117/0x118 empty at rest and B0 as uint8.
     let camera_chars = services[1]["characteristics"].as_array().unwrap();
     let kinds: Vec<&str> = camera_chars
         .iter()

@@ -37,7 +37,7 @@ mod hapcam;
 // (tests/homekit.rs) can exercise them without network/hardware.
 pub use hapcam::{
     aac_au_to_rtp_payload, annexb_split, avcc_to_annexb, camera_service, camera_slug,
-    encode_selected_suspend, encode_setup_endpoints_error, encode_streaming_status,
+    encode_streaming_status,
     encode_supported_audio, encode_supported_rtp, encode_supported_video,
     microphone_service, needs_transcode, new_shared_sessions, next_free_ts,
     protocol_information_service, rtp_ts, select_cameras,
