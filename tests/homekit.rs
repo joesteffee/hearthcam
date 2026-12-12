@@ -598,7 +598,7 @@ fn accessories_json_matches_a_reference_camera_shape() {
         .iter()
         .map(|s| s["type"].as_str().unwrap())
         .collect();
-    assert_eq!(types, vec!["3E", "110", "112", "A2"]);
+    assert_eq!(types, vec!["3E", "110", "112", "A2", "129", "204", "21A"]);
 
     // hearthcam: CameraRTPStreamManagement (0x110) must be marked as primary
     // for category 17 (IP Camera) accessories. The go2rtc fix (PR #2664) shows
