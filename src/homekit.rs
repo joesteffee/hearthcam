@@ -133,6 +133,7 @@ fn camera_accessory_services(cam: &CameraConfig) -> Vec<HapService> {
     vec![
         hapcam::camera_service(cam),
         hapcam::microphone_service(),
+        hapcam::motion_sensor_service(&cam.name),
         hapcam::data_stream_transport_service(),
         hapcam::camera_event_recording_service(),
         hapcam::camera_operating_mode_service(),

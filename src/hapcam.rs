@@ -310,6 +310,30 @@ pub fn microphone_service() -> HapService {
     }
 }
 
+
+/// hearthcam: MotionSensor service (0x85) for camera accessories.
+/// Required by HKSV for motion detection events.
+pub fn motion_sensor_service(name: &str) -> HapService {
+    HapService {
+        kind: HapAccessoryType::MotionSensor,
+        characteristics: vec![
+            (
+                HapCharacteristic::MotionDetected,
+                HapCharacteristicValue::Bool(false),
+            ),
+            (
+                HapCharacteristic::Name,
+                HapCharacteristicValue::Text(name.to_owned()),
+            ),
+            (
+                HapCharacteristic::MotionEnabled,
+                HapCharacteristicValue::Bool(true),
+            ),
+        ],
+    }
+}
+
+
 /// RFC 3640 MPEG4-GENERIC/AAC-hbr framing of one AAC access unit:
 /// 16-bit AU-headers-length in bits (0x0010 = one 2-byte AU header), then the
 /// AU header (13-bit size + 3-bit index 0), then the raw AU bytes. Max AU

@@ -1508,6 +1508,8 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         HapCharacteristic::CurrentRelativeHumidity => "10",
         HapCharacteristic::OccupancyDetected => "71",
         HapCharacteristic::MotionDetected => "22",
+        HapCharacteristic::Name => "23",
+        HapCharacteristic::MotionEnabled => "8087",
         HapCharacteristic::LeakDetected => "70",
         HapCharacteristic::ContactSensorState => "6A",
         HapCharacteristic::CurrentDoorState => "E",

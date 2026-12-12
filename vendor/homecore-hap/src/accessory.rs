@@ -103,6 +103,10 @@ pub enum HapCharacteristic {
     OccupancyDetected,
     /// `MotionDetected` (bool).
     MotionDetected,
+    /// `Name` (string) — generic name characteristic for services like MotionSensor.
+    Name,
+    /// `MotionEnabled` (bool) — MotionSensor enable/disable.
+    MotionEnabled,
     /// `LeakDetected` (uint8, 0=no leak, 1=leak detected). Re-used for falls.
     LeakDetected,
     /// `ContactSensorState` (uint8, 0=in contact, 1=not in contact).
