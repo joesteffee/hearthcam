@@ -69,6 +69,10 @@ impl HapAccessoryType {
         HapAccessoryType::Camera,
         HapAccessoryType::Microphone,
         HapAccessoryType::ProtocolInformation,
+        // hearthcam: HKSV-required services.
+        HapAccessoryType::DataStreamTransportManagement,
+        HapAccessoryType::CameraEventRecordingManagement,
+        HapAccessoryType::CameraOperatingMode,
     ];
 }
 
@@ -190,7 +194,7 @@ mod tests {
     fn all_accessory_types_defined() {
         // hearthcam: 14 now (Camera + Microphone + ProtocolInformation added
         // to the upstream 11).
-        assert_eq!(HapAccessoryType::ALL.len(), 14);
+        assert_eq!(HapAccessoryType::ALL.len(), 17);
         // Spot-check each variant is present.
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Lightbulb));
         assert!(HapAccessoryType::ALL.contains(&HapAccessoryType::Switch));
