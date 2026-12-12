@@ -1534,19 +1534,19 @@ fn characteristic_type(kind: HapCharacteristic) -> &'static str {
         // hearthcam: ProtocolInformation `Version` (0x37).
         HapCharacteristic::Version => "37",
         // hearthcam: Data Stream Transport Management (0x129) characteristics.
-        HapCharacteristic::SupportedDataStreamTransportConfiguration => "12A",
-        HapCharacteristic::SetupDataStreamTransport => "12B",
+        HapCharacteristic::SupportedDataStreamTransportConfiguration => "130",
+        HapCharacteristic::SetupDataStreamTransport => "131",
         // hearthcam: Camera Event Recording Management (0x204) characteristics.
         HapCharacteristic::SupportedCameraRecordingConfiguration => "205",
         HapCharacteristic::SupportedVideoRecordingConfiguration => "206",
         HapCharacteristic::SupportedAudioRecordingConfiguration => "207",
         HapCharacteristic::SelectedCameraRecordingConfiguration => "209",
-        HapCharacteristic::RecordingAudioActive => "122",
+        HapCharacteristic::RecordingAudioActive => "226",
         // hearthcam: Camera Operating Mode (0x21A) characteristics.
-        HapCharacteristic::EventSnapshotsActive => "21B",
-        HapCharacteristic::HomekitCameraActive => "21C",
-        HapCharacteristic::PeriodicSnapshotsActive => "21D",
-        HapCharacteristic::CameraOperatingModeIndicator => "21E",
+        HapCharacteristic::EventSnapshotsActive => "223",
+        HapCharacteristic::HomekitCameraActive => "21B",
+        HapCharacteristic::PeriodicSnapshotsActive => "225",
+        HapCharacteristic::CameraOperatingModeIndicator => "21D",
     }
 }
 
