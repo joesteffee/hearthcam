@@ -961,15 +961,19 @@ pub fn accessories_json(bridge: &HapBridge) -> Value {
                 }
                 characteristics.push(characteristic);
             }
-            // NOTE: no `primary` key. HAP only wants `primary: true` on an
-            // accessory's primary service, and HAP-NodeJS never marks a
-            // camera accessory at all; tagging AccessoryInformation as
-            // primary made iOS treat the camera as a non-camera accessory.
-            services.push(json!({
+            let mut service_json = json!({
                 "iid": 8 + 8 * s as u64,
                 "type": service_type(service.kind),
                 "characteristics": characteristics,
-            }));
+            });
+            // hearthcam: CameraRTPStreamManagement (0x110) must be marked as
+            // primary for category 17 (IP Camera) accessories. The go2rtc fix
+            // (PR #2664) shows that doorbells (category 18) need the Doorbell
+            // service marked primary to pass iOS compliance validation.
+            if service.kind == HapAccessoryType::Camera {
+                service_json["primary"] = json!(true);
+            }
+            services.push(service_json);
         }
         output.push(json!({
             "aid": aid,
