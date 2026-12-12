@@ -10,6 +10,10 @@ Single binary, no database server, no frontend build step. ffmpeg does the
 media work (record, segment, transcode); Rust owns the pipelines, the SQLite
 segment index, retention, HomeKit, and the web layer.
 
+## Apple Home setup
+
+For the setup verified with Apple Home, keep Hearthcam as the recorder and use the [separate RTSP-to-HomeKit bridge](docs/homekit-sidecar.md) to publish cameras. It pairs each camera individually and does not require Matter.
+
 ## Features
 
 - **Recording** — one ffmpeg process per (camera, tier) copies RTSP →

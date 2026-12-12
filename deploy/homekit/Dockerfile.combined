@@ -1,0 +1,10 @@
+FROM hearthcam-local:8ccb522-rtsp1 AS recorder
+FROM hearthcam-hksv:0.1.2-33557a7-r2
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl tzdata \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=recorder /usr/local/bin/hearthcam /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
+COPY --chmod=755 start-hearthcam-homekit.sh /usr/local/bin/start-hearthcam-homekit
+EXPOSE 3000 8554 51830-51837
+ENTRYPOINT ["/usr/local/bin/start-hearthcam-homekit"]
+CMD ["hearthcam", "--config", "/etc/hearthcam/hearthcam.yaml"]

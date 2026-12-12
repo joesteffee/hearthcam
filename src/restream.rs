@@ -738,19 +738,11 @@ async fn connection_task(
                     let audio_track = state.tracks.get(&1).cloned();
                     let pump_transport = match video_track {
                         Some(TrackState {
-                            transport: TransportSpec::TcpInterleaved { video_ch, audio_ch },
+                            transport: TransportSpec::TcpInterleaved { video_ch, .. },
                             ..
                         }) => PumpTransport::Tcp {
                             video_ch,
-                            audio_ch: audio_track
-                                .as_ref()
-                                .and_then(|t| match t.transport {
-                                    TransportSpec::TcpInterleaved { audio_ch, .. } => {
-                                        Some(audio_ch)
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or(audio_ch),
+                            audio_ch: audio_rtp_channel(audio_track.as_ref()),
                         },
                         Some(TrackState {
                             transport: TransportSpec::Udp { .. },
@@ -775,7 +767,7 @@ async fn connection_task(
                         }
                         None => PumpTransport::Tcp {
                             video_ch: 0,
-                            audio_ch: 1,
+                            audio_ch: None,
                         },
                     };
                     tokio::spawn(pump_task(
@@ -915,11 +907,33 @@ async fn discard_body(rd: &mut (impl AsyncRead + Unpin), req: &RequestHead) {
     }
 }
 
+#[cfg(test)]
+mod interleaved_regression {
+    use super::*;
+
+    #[test]
+    fn audio_requires_its_own_setup_and_uses_the_rtp_channel() {
+        assert_eq!(audio_rtp_channel(None), None);
+        let track = TrackState {
+            transport: TransportSpec::TcpInterleaved { video_ch: 2, audio_ch: 3 },
+            udp_socks: None,
+        };
+        assert_eq!(audio_rtp_channel(Some(&track)), Some(2));
+    }
+}
+
+fn audio_rtp_channel(track: Option<&TrackState>) -> Option<u16> {
+    match track?.transport {
+        TransportSpec::TcpInterleaved { video_ch, .. } => Some(video_ch),
+        _ => None,
+    }
+}
+
 /// Transport the pump writes RTP to.
 enum PumpTransport {
     Tcp {
         video_ch: u16,
-        audio_ch: u16,
+        audio_ch: Option<u16>,
     },
     Udp {
         rtp: tokio::net::UdpSocket,
@@ -936,8 +950,9 @@ async fn send_rtp(
 ) {
     match transport {
         PumpTransport::Tcp { video_ch, audio_ch } => {
-            let ch = if video { *video_ch } else { *audio_ch };
-            let _ = writer.send(interleave_frame(ch, pkt));
+            if let Some(ch) = if video { Some(*video_ch) } else { *audio_ch } {
+                let _ = writer.send(interleave_frame(ch, pkt));
+            }
         }
         PumpTransport::Udp { rtp, client } => {
             let _ = rtp.send_to(pkt, client).await;

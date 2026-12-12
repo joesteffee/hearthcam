@@ -1,0 +1,47 @@
+diff --git a/src/camera/rtp_session.rs b/src/camera/rtp_session.rs
+index c0d596c..071c4d5 100644
+--- a/src/camera/rtp_session.rs
++++ b/src/camera/rtp_session.rs
+@@ -134,7 +134,8 @@ fn srtp_out(
+     );
+     let mut a: Vec<String> = Vec::new();
+     let mut add = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+-    add(&["-payload_type", &pt.to_string(), "-ssrc", &ssrc.to_string()]);
++    // FFmpeg's AVOption is signed int32, but its RTP header uses these same 32 bits.
++    add(&["-payload_type", &pt.to_string(), "-ssrc", &(ssrc as i32).to_string()]);
+     add(&["-f", "rtp", "-srtp_out_suite", "AES_CM_128_HMAC_SHA1_80"]);
+     add(&["-srtp_out_params", &key, &url]);
+     a
+diff --git a/src/redact.rs b/src/redact.rs
+index 1c95855..e4288a9 100644
+--- a/src/redact.rs
++++ b/src/redact.rs
+@@ -33,10 +33,10 @@ fn redact_userinfo(url: &str) -> String {
+     )
+ }
+ 
+-/// Replaces the value of `user=` and `password=` in path params (iCSee).
+-/// The value ends at `&`, a space, or end of text.
++/// Masks iCSee's `user`/`password` path parameters and Hearthcam's RTSP query `token`.
++/// The value ends at `&`, whitespace, or end of text.
+ fn redact_path_params(url: &str) -> String {
+-    const KEYS: [&str; 2] = ["user=", "password="];
++    const KEYS: [&str; 3] = ["user=", "password=", "token="];
+     let bytes = url.as_bytes();
+     let mut out = String::with_capacity(url.len());
+     let mut i = 0;
+@@ -90,6 +90,14 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn redacts_restream_query_token() {
++        assert_eq!(
++            redact("rtsp://192.0.2.1:8554/front/main?token=fixture-secret&option=1"),
++            "rtsp://192.0.2.1:8554/front/main?token=***&option=1",
++        );
++    }
++
+     #[test]
+     fn leaves_plain_urls_untouched() {
+         assert_eq!(

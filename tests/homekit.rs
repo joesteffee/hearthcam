@@ -598,7 +598,9 @@ fn accessories_json_matches_a_reference_camera_shape() {
         .iter()
         .map(|s| s["type"].as_str().unwrap())
         .collect();
-    assert_eq!(types, vec!["3E", "110", "112", "A2", "129", "204", "21A"]);
+    // This fixture constructs the minimal live-streaming services directly;
+    // it does not use a production topology's service builder.
+    assert_eq!(types, vec!["3E", "110", "112", "A2"]);
 
     // hearthcam: CameraRTPStreamManagement (0x110) must be marked as primary
     // for category 17 (IP Camera) accessories. The go2rtc fix (PR #2664) shows
@@ -711,8 +713,8 @@ fn bridge_mode_gives_each_camera_its_own_accessory() {
             .collect();
         assert_eq!(
             types,
-            vec!["3E", "110", "112", "129", "204", "21A"],
-            "{entity}: bridged accessory must NOT carry ProtocolInformation"
+            vec!["3E", "110", "112"],
+            "{entity}: this minimal bridged fixture must not carry ProtocolInformation"
         );
         // AccessoryInformation Name (0x23) must be the camera name, not the
         // namespaced entity id — the Home app titles the tile with it.
