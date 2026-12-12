@@ -711,7 +711,7 @@ fn bridge_mode_gives_each_camera_its_own_accessory() {
             .collect();
         assert_eq!(
             types,
-            vec!["3E", "110", "112"],
+            vec!["3E", "110", "112", "129", "204", "21A"],
             "{entity}: bridged accessory must NOT carry ProtocolInformation"
         );
         // AccessoryInformation Name (0x23) must be the camera name, not the
