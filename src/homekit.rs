@@ -130,7 +130,13 @@ fn build_advertiser(cfg: &HomekitConfig, instance: &str) -> Result<Arc<dyn MdnsA
 /// publishing accessory only — HAP-NodeJS puts it on the bridge root (aid 1) and
 /// never on bridged accessories.
 fn camera_accessory_services(cam: &CameraConfig) -> Vec<HapService> {
-    vec![hapcam::camera_service(cam), hapcam::microphone_service()]
+    vec![
+        hapcam::camera_service(cam),
+        hapcam::microphone_service(),
+        hapcam::data_stream_transport_service(),
+        hapcam::camera_event_recording_service(),
+        hapcam::camera_operating_mode_service(),
+    ]
 }
 
 /// Immutable per-run environment shared by the accessory builders and the
