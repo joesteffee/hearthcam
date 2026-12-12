@@ -1491,6 +1491,12 @@ fn service_type(kind: HapAccessoryType) -> &'static str {
         // hearthcam: ProtocolInformation (HAP-NodeJS adds it to every primary
         // accessory when publishing).
         HapAccessoryType::ProtocolInformation => "A2",
+        // hearthcam: Data Stream Transport Management (0x129) — required for HKSV.
+        HapAccessoryType::DataStreamTransportManagement => "129",
+        // hearthcam: Camera Event Recording Management (0x204) — required for HKSV.
+        HapAccessoryType::CameraEventRecordingManagement => "204",
+        // hearthcam: Camera Operating Mode (0x21A) — required for HKSV.
+        HapAccessoryType::CameraOperatingMode => "21A",
     }
 }
 

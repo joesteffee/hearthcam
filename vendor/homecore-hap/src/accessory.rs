@@ -140,6 +140,31 @@ pub enum HapCharacteristic {
     /// hearthcam: `Version` (0x37, string, pr) on `ProtocolInformation`
     /// (0xA2). HAP-NodeJS sets it to `"1.1.0"` for every accessory.
     Version,
+    // hearthcam: Data Stream Transport Management (0x129) characteristics.
+    /// `SupportedDataStreamTransportConfiguration` (0x12A, tlv8, pr).
+    SupportedDataStreamTransportConfiguration,
+    /// `SetupDataStreamTransport` (0x12B, tlv8, pr+pw).
+    SetupDataStreamTransport,
+    // hearthcam: Camera Event Recording Management (0x204) characteristics.
+    /// `SupportedCameraRecordingConfiguration` (0x205, tlv8, pr).
+    SupportedCameraRecordingConfiguration,
+    /// `SupportedVideoRecordingConfiguration` (0x206, tlv8, pr).
+    SupportedVideoRecordingConfiguration,
+    /// `SupportedAudioRecordingConfiguration` (0x207, tlv8, pr).
+    SupportedAudioRecordingConfiguration,
+    /// `SelectedCameraRecordingConfiguration` (0x209, tlv8, pr+pw).
+    SelectedCameraRecordingConfiguration,
+    /// `RecordingAudioActive` (0x122, uint8, pr+pw+ev).
+    RecordingAudioActive,
+    // hearthcam: Camera Operating Mode (0x21A) characteristics.
+    /// `EventSnapshotsActive` (0x21B, uint8, pr+pw+ev).
+    EventSnapshotsActive,
+    /// `HomekitCameraActive` (0x21C, uint8, pr+pw+ev).
+    HomekitCameraActive,
+    /// `PeriodicSnapshotsActive` (0x21D, uint8, pr+pw+ev).
+    PeriodicSnapshotsActive,
+    /// `CameraOperatingModeIndicator` (0x21E, uint8, pr+pw+ev).
+    CameraOperatingModeIndicator,
 }
 
 /// Typed value carried by a HAP characteristic update.

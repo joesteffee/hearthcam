@@ -345,12 +345,16 @@ async fn run_single(
     }
     // Each camera gets its 0x110 service plus the 0x112 Microphone service
     // (required Mute characteristic) for listen-in audio.
+    // Also add the HKSV-required services: 0x129, 0x204, 0x21A.
     let mut services = Vec::new();
     for cam in &cameras {
         services.push(hapcam::camera_service(cam));
         services.push(hapcam::microphone_service());
     }
     services.push(hapcam::protocol_information_service());
+    services.push(hapcam::data_stream_transport_service());
+    services.push(hapcam::camera_event_recording_service());
+    services.push(hapcam::camera_operating_mode_service());
     let sessions = hapcam::new_shared_sessions();
     let handle = bring_up(
         AccessorySpec {
@@ -460,11 +464,17 @@ async fn run_per_camera(
             .checked_add(i as u16)
             .ok_or_else(|| anyhow!("homekit port overflow at camera {i}"))?;
         // 0x110 camera service + 0x112 Microphone service (required Mute)
-        // + 0xA2 ProtocolInformation (HAP version, added by HAP-NodeJS).
+        // + 0xA2 ProtocolInformation (HAP version, added by HAP-NodeJS)
+        // + 0x129 Data Stream Transport Management (required for HKSV)
+        // + 0x204 Camera Event Recording Management (required for HKSV)
+        // + 0x21A Camera Operating Mode (required for HKSV).
         let services = vec![
             hapcam::camera_service(cam),
             hapcam::microphone_service(),
             hapcam::protocol_information_service(),
+            hapcam::data_stream_transport_service(),
+            hapcam::camera_event_recording_service(),
+            hapcam::camera_operating_mode_service(),
         ];
         let handle = bring_up(
             AccessorySpec {

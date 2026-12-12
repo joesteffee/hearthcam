@@ -210,6 +210,94 @@ pub fn protocol_information_service() -> HapService {
     }
 }
 
+/// hearthcam: Data Stream Transport Management service (0x129).
+/// Required for HomeKit Secure Video recordings.
+pub fn data_stream_transport_service() -> HapService {
+    HapService {
+        kind: HapAccessoryType::DataStreamTransportManagement,
+        characteristics: vec![
+            (
+                HapCharacteristic::SupportedDataStreamTransportConfiguration,
+                // Empty TLV8 at rest — the controller writes the supported config.
+                HapCharacteristicValue::Raw(vec![]),
+            ),
+            (
+                HapCharacteristic::SetupDataStreamTransport,
+                // Empty TLV8 at rest — the controller writes the setup request.
+                HapCharacteristicValue::Raw(vec![]),
+            ),
+            (
+                HapCharacteristic::Version,
+                HapCharacteristicValue::Text("1.0".to_owned()),
+            ),
+        ],
+    }
+}
+
+/// hearthcam: Camera Event Recording Management service (0x204).
+/// Required for HomeKit Secure Video recordings.
+pub fn camera_event_recording_service() -> HapService {
+    HapService {
+        kind: HapAccessoryType::CameraEventRecordingManagement,
+        characteristics: vec![
+            (
+                HapCharacteristic::Active,
+                HapCharacteristicValue::UInt8(0),
+            ),
+            (
+                HapCharacteristic::SupportedCameraRecordingConfiguration,
+                // Empty TLV8 at rest.
+                HapCharacteristicValue::Raw(vec![]),
+            ),
+            (
+                HapCharacteristic::SupportedVideoRecordingConfiguration,
+                // Empty TLV8 at rest.
+                HapCharacteristicValue::Raw(vec![]),
+            ),
+            (
+                HapCharacteristic::SupportedAudioRecordingConfiguration,
+                // Empty TLV8 at rest.
+                HapCharacteristicValue::Raw(vec![]),
+            ),
+            (
+                HapCharacteristic::SelectedCameraRecordingConfiguration,
+                // Empty TLV8 at rest.
+                HapCharacteristicValue::Raw(vec![]),
+            ),
+            (
+                HapCharacteristic::RecordingAudioActive,
+                HapCharacteristicValue::UInt8(0),
+            ),
+        ],
+    }
+}
+
+/// hearthcam: Camera Operating Mode service (0x21A).
+/// Required for HomeKit Secure Video recordings.
+pub fn camera_operating_mode_service() -> HapService {
+    HapService {
+        kind: HapAccessoryType::CameraOperatingMode,
+        characteristics: vec![
+            (
+                HapCharacteristic::EventSnapshotsActive,
+                HapCharacteristicValue::UInt8(1),
+            ),
+            (
+                HapCharacteristic::HomekitCameraActive,
+                HapCharacteristicValue::UInt8(1),
+            ),
+            (
+                HapCharacteristic::PeriodicSnapshotsActive,
+                HapCharacteristicValue::UInt8(1),
+            ),
+            (
+                HapCharacteristic::CameraOperatingModeIndicator,
+                HapCharacteristicValue::UInt8(1),
+            ),
+        ],
+    }
+}
+
 pub fn microphone_service() -> HapService {
     HapService {
         kind: HapAccessoryType::Microphone,
