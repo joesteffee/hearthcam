@@ -49,6 +49,15 @@ pub enum HapAccessoryType {
     /// every primary accessory at publish time; iOS uses it to decide which
     /// features it may use with the accessory.
     ProtocolInformation,
+    /// hearthcam: HAP `DataStreamTransportManagement` (0x129) — required by
+    /// HKSV for camera stream configuration.
+    DataStreamTransportManagement,
+    /// hearthcam: HAP `CameraEventRecordingManagement` (0x204) — required by
+    /// HKSV for event recording configuration.
+    CameraEventRecordingManagement,
+    /// hearthcam: HAP `CameraOperatingMode` (0x21A) — required by HKSV for
+    /// camera operating mode control.
+    CameraOperatingMode,
 }
 
 impl HapAccessoryType {
