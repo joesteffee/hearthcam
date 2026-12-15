@@ -12,9 +12,8 @@ stop() {
 trap 'stop; exit 0' TERM INT
 "$@" &
 pids+=("$!")
-# Keep the bridge on its tested Debian FFmpeg (signed SSRC); the recorder
-# keeps its own FFmpeg under /usr/local/bin, including NVENC support.
-PATH=/usr/bin:/bin /usr/local/bin/hksv-rtsp-bridge --config /etc/hksv-rtsp-bridge/config.toml &
+# Bridge and recorder share the single ffmpeg in /usr/local/bin (BtbN build, NVENC).
+PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/hksv-rtsp-bridge --config /etc/hksv-rtsp-bridge/config.toml &
 pids+=("$!")
 # If either required process fails or exits unexpectedly, restart the whole unit.
 status=0

@@ -1,10 +1,50 @@
-FROM hearthcam-local:8ccb522-rtsp1 AS recorder
-FROM hearthcam-hksv:0.1.2-33557a7-r2
+# syntax=docker/dockerfile:1
+# Combined Hearthcam recorder + hksv-rtsp-bridge HomeKit publisher in one image.
+# Both processes share the single ffmpeg in /usr/local/bin (BtbN build with
+# NVENC/NVDEC); the bridge's audio timestamps adapt to ffmpeg 6+ (see the fork).
+#
+# Build from the Hearthcam checkout:
+#   docker build -f deploy/homekit/Dockerfile.combined -t hearthcam-homekit .
+ARG BRIDGE_REPO=joesteffee/hksv-rtsp-bridge
+ARG BRIDGE_REV=5b9f5b1262f9d88ab19f3b670e96ace4025be20f
+
+# ---- recorder -------------------------------------------------------------
+FROM rust:1-bookworm AS recorder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY vendor ./vendor
+COPY src ./src
+COPY web ./web
+RUN cargo build --release --locked
+
+# ---- HomeKit bridge (classic HAP, hksv-rtsp-bridge fork) ------------------
+FROM rust:1-bookworm AS bridge
+ARG BRIDGE_REPO
+ARG BRIDGE_REV
+ADD https://github.com/${BRIDGE_REPO}/archive/${BRIDGE_REV}.tar.gz /tmp/bridge.tar.gz
+RUN mkdir /bridge && tar -xzf /tmp/bridge.tar.gz --strip-components=1 -C /bridge
+WORKDIR /bridge
+RUN cargo build --release --locked
+
+# ---- runtime ---------------------------------------------------------------
+FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl tzdata \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata curl xz-utils \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=recorder /usr/local/bin/hearthcam /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
-COPY --chmod=755 start-hearthcam-homekit.sh /usr/local/bin/start-hearthcam-homekit
+# BtbN's linux64-gpl build ships h264_nvenc/hevc_nvenc/cuvid and libx264 as a
+# CPU fallback; the NVIDIA libraries are dlopened at runtime, so the image
+# needs `--gpus=all` only when NVENC transcode is actually used.
+ADD https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz /tmp/ffmpeg.tar.xz
+RUN set -eux; \
+    mkdir -p /tmp/ff; \
+    tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ff; \
+    install -m 755 "$(find /tmp/ff -name ffmpeg -type f | head -1)" /usr/local/bin/ffmpeg; \
+    install -m 755 "$(find /tmp/ff -name ffprobe -type f | head -1)" /usr/local/bin/ffprobe; \
+    rm -rf /tmp/ff /tmp/ffmpeg.tar.xz; \
+    ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_nvenc
+COPY --from=recorder /src/target/release/hearthcam /usr/local/bin/hearthcam
+COPY --from=bridge /bridge/target/release/hksv-rtsp-bridge /usr/local/bin/hksv-rtsp-bridge
+COPY --chmod=755 deploy/homekit/start-hearthcam-homekit.sh /usr/local/bin/start-hearthcam-homekit
 EXPOSE 3000 8554 51830-51837
 ENTRYPOINT ["/usr/local/bin/start-hearthcam-homekit"]
 CMD ["hearthcam", "--config", "/etc/hearthcam/hearthcam.yaml"]

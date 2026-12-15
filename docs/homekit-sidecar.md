@@ -26,18 +26,19 @@ Use a Hearthcam build that includes the RTSP TCP track-routing fix in `src/restr
 3. Start the bridge using the upstream Docker Compose setup, substituting the image built above. Put it on a LAN where Apple Home can discover and reach its `_hap._tcp` advertisements. If using a LAN-attached container network, give the bridge a stable address; do not route HAP through an HTTP proxy. Mount `config.toml` read-only and keep the bridge’s state directory on persistent storage. Keep the setup code, token and pairing database out of version control.
 4. In Apple Home, use Add Accessory → More Options and choose the new camera name. Pair each camera separately using the shared `setup_code` from the bridge config. Keep existing bridge state across upgrades; deleting it changes the accessory identities.
 
-The verified scope is live video and snapshots. The bridge ingest accepts PCMA audio, while Hearthcam’s RTSP restream provides AAC, so this setup does not provide listen-in audio. Motion triggers and iCloud recording were not configured or verified. A camera can advertise and pair even if its RTSP source is offline.
+The verified scope is live video, snapshots and listen-in audio. Hearthcam’s RTSP restream provides AAC audio; the bridge decodes it with a small ffmpeg (to G.711 A-law, 8 kHz mono) and publishes it as the 16 kHz Opus stream Apple Home expects. Motion triggers and iCloud recording were not configured or verified. A camera can advertise and pair even if its RTSP source is offline.
 
 ## Run both processes in one container (optional)
 
-For one Docker container rather than two, build [the combined image](../deploy/homekit/Dockerfile.combined). Tag a recorder image containing the RTSP fix as `hearthcam-local:8ccb522-rtsp1` and the patched bridge image as `hearthcam-hksv:0.1.2-33557a7-r2` (these are local build inputs, not remote tags). From the Hearthcam checkout:
+For one Docker container rather than two, build [the combined image](../deploy/homekit/Dockerfile.combined). It builds the recorder and the bridge from source in one multi-stage Dockerfile and ships a single ffmpeg in `/usr/local/bin` (the BtbN NVENC build), used by both processes. The bridge source is the fork `joesteffee/hksv-rtsp-bridge`, pinned by `BRIDGE_REV` in the Dockerfile; it carries the compatibility patch (token redaction, unsigned SSRC) plus the HomeKit streaming fixes: one H.264 slice per frame, non-interleaved packetization, HAP StreamingStatus parity, and audio timestamps that work with ffmpeg 6+.
+
+CI publishes the combined image on every push to `main` as `ghcr.io/joesteffee/hearthcam:homekit` (and `:homekit-<sha>`). To build it locally from the Hearthcam checkout:
 
 ```sh
-docker build -f deploy/homekit/Dockerfile.combined \
-  -t hearthcam-local:homekit-combined deploy/homekit
+docker build -f deploy/homekit/Dockerfile.combined -t hearthcam-homekit .
 ```
 
-Use the recorder's existing runtime options and mounts, plus the bridge config file at `/etc/hksv-rtsp-bridge/config.toml` (read-only) and its persistent state at the configured `state_dir`. Keep the existing recorder address and stop the standalone bridge before starting the combined image. The HomeKit publisher discovers on the recorder’s address after the move. Keep the bridge’s device IDs, controller records, and setup code by reusing its state and configuration. Do not run two copies with the same accessory identities. The combined image deliberately uses separate FFmpeg binaries for the two processes: the bridge uses Debian FFmpeg’s signed `-ssrc` and the recorder retains its NVENC-capable FFmpeg.
+Use the recorder's existing runtime options and mounts, plus the bridge config file at `/etc/hksv-rtsp-bridge/config.toml` (read-only) and its persistent state at the configured `state_dir`. Keep the existing recorder address and stop the standalone bridge before starting the combined image. The HomeKit publisher discovers on the recorder’s address after the move. Keep the bridge’s device IDs, controller records, and setup code by reusing its state and configuration. Do not run two copies with the same accessory identities.
 
 ## Verify or roll back
 
