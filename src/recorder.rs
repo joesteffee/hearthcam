@@ -57,7 +57,7 @@
 //! - Death detection: ffmpeg exit is detected via `try_wait`; a stall deadline
 //!   also triggers the same restart-with-backoff path. The deadline is based
 //!   on the highest segment index present on disk (`.mp4` or `.part`, via
-//!   `scan_max_index_opt`) plus `max(20s, 2*segment_secs)` of grace, re-armed
+//!   `scan_parts`) plus `max(20s, 2*segment_secs)` of grace, re-armed
 //!   on every indexed segment — NOT on the consecutive `.part` count, which
 //!   resets to 1 each time a closed part is renamed to `.mp4` (that bug
 //!   restarted every healthy run ~30 s in, deleting the in-flight part).
@@ -143,6 +143,7 @@ fn final_name(index: u64) -> String {
 
 /// Highest `seg_` index present in `dir` (final `.mp4` or leftover `.part`),
 /// 0 if none.
+#[cfg(test)]
 fn scan_max_index(dir: &Path) -> Result<u64> {
     Ok(scan_max_index_opt(dir)?.unwrap_or(0))
 }
@@ -151,26 +152,57 @@ fn scan_max_index(dir: &Path) -> Result<u64> {
 /// `seg_` file at all — lets callers distinguish "fresh directory" (first
 /// segment index is 0) from "highest existing index is 0" (restart at 1).
 fn scan_max_index_opt(dir: &Path) -> Result<Option<u64>> {
+    Ok(scan_parts(dir)?.0)
+}
+
+/// One `read_dir` pass over `dir` yielding the two facts the recorder needs:
+/// the highest `seg_` index present (`.mp4` or `.part`, `None` when the dir
+/// holds no valid `seg_` file) and the indices of every `seg_XXXXXX.mp4.part`
+/// file found, ascending.
+///
+/// The poll loop used to pair a full scan with a `statx` on *every* index
+/// between `start_number` and the highest. Once a day dir accumulated tens
+/// of thousands of segments (a long-lived run keeps writing into its
+/// spawn-date dir), that was ~19k doomed path walks per tick per recorder —
+/// roughly two thirds of the whole binary burned in kernel dcache/path
+/// lookup (profiled 2026-12 on an 8-camera tower). Knowing exactly which
+/// indices have `.part` files up front reduces a tick to one `getdents`
+/// batch plus a stat per part that actually exists (typically one or two).
+///
+/// Index parsing matches the historical [`scan_max_index_opt`] rules: the
+/// name must start with `seg_` and the substring before the first `.` must
+/// be exactly six ASCII digits.
+fn scan_parts(dir: &Path) -> Result<(Option<u64>, Vec<u64>)> {
     let mut max: Option<u64> = None;
+    let mut parts: Vec<u64> = Vec::new();
     let entries = std::fs::read_dir(dir).with_context(|| format!("scanning {}", dir.display()))?;
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        // Bind the OsString first so `to_str` can borrow from it (no
+        // per-entry String allocation like the old scanner did).
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
             continue;
         };
         let Some(rest) = name.strip_prefix("seg_") else {
             continue;
         };
-        let stem = rest.split('.').next().unwrap_or("");
+        let (stem, _) = rest.split_once('.').unwrap_or((rest, ""));
         if stem.len() != 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        if let Ok(n) = stem.parse::<u64>() {
-            if max.is_none_or(|m| n > m) {
-                max = Some(n);
-            }
+        let Ok(n) = stem.parse::<u64>() else {
+            continue;
+        };
+        if max.is_none_or(|m| n > m) {
+            max = Some(n);
+        }
+        if rest.ends_with(".mp4.part") {
+            parts.push(n);
         }
     }
-    Ok(max)
+    parts.sort_unstable();
+    parts.dedup();
+    Ok((max, parts))
 }
 
 /// Remove stale `*.mp4.part` files (crashed-run leftovers) from `dir`.
@@ -388,20 +420,32 @@ async fn record_once(
                 // every part *below* the newest existing one once it has gone
                 // quiet; the newest part is still in flight and must not be
                 // renamed out from under a running ffmpeg. The scan must use
-                // the highest index on disk (scan_max_index), not the
-                // consecutive `.part` count: indexing renames parts to `.mp4`,
-                // so the count resets to 1 every tick and only the first part
-                // of each run ever got indexed (observed live: 1068 orphan
-                // `.part` files, 0 `.mp4`, empty DB).
+                // the highest index on disk, not the consecutive `.part`
+                // count: indexing renames parts to `.mp4`, so the count
+                // resets to 1 every tick and only the first part of each run
+                // ever got indexed (observed live: 1068 orphan `.part`
+                // files, 0 `.mp4`, empty DB).
+                //
+                // One `scan_parts` pass yields the highest index *and* the
+                // `.part` files that actually exist, so a tick stats only
+                // the one or two live parts — it never walks the path of
+                // every index between `start_number` and the highest, which
+                // in a multi-day day dir meant tens of thousands of doomed
+                // statx calls per tick (the profiled CPU hog).
                 let mut new_progress = false;
-                let highest = scan_max_index_opt(&dir).ok().flatten();
+                let (highest, part_indices) = scan_parts(&dir).unwrap_or((None, Vec::new()));
                 if let Some(h) = highest {
                     if highest_seen.is_none_or(|s| h > s) {
                         highest_seen = Some(h);
                         new_progress = true;
                     }
-                    let mut n = start_number;
-                    while n < h {
+                    for &n in &part_indices {
+                        // Same range the old per-index walk covered: parts
+                        // at or above this run's start index, strictly below
+                        // the newest index (the in-flight part stays put).
+                        if n < start_number || n >= h {
+                            continue;
+                        }
                         let p = dir.join(part_name(n));
                         let quiet = std::fs::metadata(&p)
                             .ok()
@@ -413,19 +457,8 @@ async fn record_once(
                         {
                             *attempt = 0; // successful indexing resets backoff
                         }
-                        n += 1;
                     }
                 }
-                // The deadline must follow the *highest segment index on
-                // disk* (final `.mp4` or the in-flight `.part`), not the
-                // consecutive `.part` count: renaming a closed part to `.mp4`
-                // resets that count to 1, so a count-based deadline would
-                // fire `grace` seconds into every healthy run and restart
-                // ffmpeg in a storm (observed live: every ~30 s per camera,
-                // deleting the in-flight `.part` each cycle and losing
-                // footage). Progress is measured by `scan_max_index`, which
-                // sees both file kinds; indexing also counts as progress so a
-                // quiet-but-indexing run never trips the deadline.
                 if new_progress {
                     last_progress_ms = now;
                 }
@@ -436,7 +469,7 @@ async fn record_once(
                 // fire `grace` seconds into every healthy run and restart
                 // ffmpeg in a storm (observed live: every ~30 s per camera,
                 // deleting the in-flight `.part` each cycle and losing
-                // footage). Progress is measured by `scan_max_index`, which
+                // footage). Progress is measured by `scan_parts`, which
                 // sees both file kinds; indexing also counts as progress so a
                 // quiet-but-indexing run never trips the deadline.
                 //
@@ -493,30 +526,29 @@ fn index_trailing(
     start_number: u64,
 ) {
     // The poll loop renames parts sequentially, so at clean-exit time only
-    // trailing parts may remain un-indexed; walk every index up to the
-    // highest file present and index any part still on disk.
-    let max = scan_max_index(dir).unwrap_or(start_number);
-    let mut n = start_number;
-    while n <= max && n.saturating_sub(start_number) <= 4096 {
-        let part = dir.join(part_name(n));
-        if part.exists()
-            && !index_segment(
-                db,
-                camera,
-                tier,
-                dir,
-                y,
-                m,
-                d,
-                spawn_ms,
-                segment_secs,
-                n - start_number,
-                n,
-            )
-        {
+    // trailing parts may remain un-indexed; index any part still on disk
+    // from the run's first index up to the 4096 cap. One scan pass replaces
+    // the old walk that probed every index with `exists()`.
+    let (_, part_indices) = scan_parts(dir).unwrap_or((None, Vec::new()));
+    for n in part_indices {
+        if n < start_number || n.saturating_sub(start_number) > 4096 {
+            continue;
+        }
+        if !index_segment(
+            db,
+            camera,
+            tier,
+            dir,
+            y,
+            m,
+            d,
+            spawn_ms,
+            segment_secs,
+            n - start_number,
+            n,
+        ) {
             break;
         }
-        n += 1;
     }
 }
 
@@ -636,6 +668,26 @@ mod tests {
         assert!(!dir.path().join("seg_000009.mp4.part").exists());
         assert!(dir.path().join("seg_000003.mp4").exists());
         assert!(dir.path().join("other.txt").exists());
+    }
+
+    #[test]
+    fn scan_parts_reports_max_and_live_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fresh dir: no valid seg_ file → (None, []).
+        let (max, parts) = scan_parts(dir.path()).unwrap();
+        assert_eq!(max, None);
+        assert!(parts.is_empty());
+
+        std::fs::write(dir.path().join("seg_000003.mp4"), b"x").unwrap();
+        std::fs::write(dir.path().join("seg_000009.mp4.part"), b"x").unwrap();
+        std::fs::write(dir.path().join("seg_000005.mp4.part"), b"x").unwrap();
+        std::fs::write(dir.path().join("other.txt"), b"x").unwrap();
+        std::fs::write(dir.path().join("seg_ab.mp4"), b"x").unwrap();
+        // Unrelated names and malformed stems are ignored; parts come back
+        // ascending so the poll loop indexes in the same order as before.
+        let (max, parts) = scan_parts(dir.path()).unwrap();
+        assert_eq!(max, Some(9));
+        assert_eq!(parts, vec![5, 9]);
     }
 
     #[test]
