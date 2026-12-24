@@ -264,6 +264,12 @@ class LiveTile {
   }
 }
 
+// One entry per camera: prefer a browser-playable (non-H.265) tier, else the first.
+function displayTier(cam) {
+  const tiers = cam.tiers || [];
+  return tiers.find((t) => !t.h265) || tiers[0] || null;
+}
+
 async function initLive() {
   const grid = document.getElementById('grid');
   const msg = document.getElementById('grid-msg');
@@ -272,10 +278,10 @@ async function initLive() {
     if (!cams.length) { msg.textContent = 'No cameras configured.'; return; }
     let n = 0;
     for (const cam of cams) {
-      for (const t of cam.tiers || []) {
-        new LiveTile(grid, cam.name, t.tier, !!t.h265).start();
-        n++;
-      }
+      const t = displayTier(cam);
+      if (!t) continue;
+      new LiveTile(grid, cam.name, t.tier, !!t.h265).start();
+      n++;
     }
     if (!n) msg.textContent = 'No streams configured.';
   } catch (e) {
@@ -517,16 +523,32 @@ async function initStatus() {
     const rows = document.getElementById('cam-rows');
     rows.innerHTML = '';
     for (const cam of s.cameras || []) {
-      for (const t of cam.tiers || []) {
-        const tr = document.createElement('tr');
-        const age = t.age_ms;
-        const cls = age == null ? 'red' : age < 60000 ? 'green' : age < 300000 ? 'amber' : 'red';
+      const tiers = cam.tiers || [];
+      const tr = document.createElement('tr');
+      if (!tiers.length) {
         tr.innerHTML =
-          `<td>${escapeHtml(cam.name)}</td><td>${escapeHtml(t.tier)}</td>` +
-          `<td>${age == null ? 'never' : HC.fmtDateTime(t.last_segment_ms)}</td>` +
-          `<td><span class="dot ${cls}"></span> ${HC.fmtAge(age)}</td>`;
+          `<td>${escapeHtml(cam.name)}</td><td class="muted">&mdash;</td>` +
+          `<td class="muted">never</td>` +
+          `<td><span class="dot red"></span> never</td>`;
         rows.appendChild(tr);
+        continue;
       }
+      // One row per camera: every tier's last segment in one cell; the dot
+      // tracks the freshest tier so a camera stays green while any stream records.
+      let best = null;
+      for (const t of tiers) {
+        if (t.age_ms != null && (best == null || t.age_ms < best.age_ms)) best = t;
+      }
+      const age = best ? best.age_ms : null;
+      const cls = age == null ? 'red' : age < 60000 ? 'green' : age < 300000 ? 'amber' : 'red';
+      const lastDetail = tiers
+        .map((t) => `${escapeHtml(t.tier)}: ${t.age_ms == null ? 'never' : HC.fmtDateTime(t.last_segment_ms)}`)
+        .join(' &middot; ');
+      tr.innerHTML =
+        `<td>${escapeHtml(cam.name)}</td><td>${tiers.map((t) => escapeHtml(t.tier)).join(' + ')}</td>` +
+        `<td>${lastDetail}</td>` +
+        `<td><span class="dot ${cls}"></span> ${HC.fmtAge(age)}</td>`;
+      rows.appendChild(tr);
     }
     if (!(s.cameras || []).length) {
       rows.innerHTML = '<tr><td colspan="4" class="muted">no cameras configured</td></tr>';
