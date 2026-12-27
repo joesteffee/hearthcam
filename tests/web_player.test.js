@@ -47,7 +47,7 @@ function createContext() {
 
   const context = vm.createContext(sandbox);
   // Append code to assign functions to sandbox.__exports
-  const script = appSource + '\n__exports.mimeFromMp4 = mimeFromMp4;\n__exports.SegmentPlayer = SegmentPlayer;';
+  const script = appSource + '\n__exports.mimeFromMp4 = mimeFromMp4;\n__exports.SegmentPlayer = SegmentPlayer;\n__exports.normalizeFragments = normalizeFragments;\n__exports.LiveTile = LiveTile;';
   vm.runInContext(script, context);
   return sandbox;
 }
@@ -594,4 +594,224 @@ test('evictOld removes from buffered start, and never past currentTime - 1', asy
   // Should remove from buffered start (0) to min(100 - 30, 50 - 1) = min(70, 49) = 49
   assert.strictEqual(removeStart, 0, 'Expected removeStart to be buffered start');
   assert.strictEqual(removeEnd, 49, 'Expected removeEnd to be min(end - keepSecs, currentTime - 1)');
+});
+
+// normalizeFragments tests
+function buildMoofWithTfhd(baseDataOffset) {
+  // Build tfhd with flags 0x000039 (base-data-offset present)
+  const tfhdBody = Buffer.alloc(28);
+  tfhdBody.writeUInt32BE(0x000039, 0); // version/flags
+  tfhdBody.writeUInt32BE(1, 4); // track_ID
+  tfhdBody.writeBigUInt64BE(BigInt(baseDataOffset), 8); // base_data_offset (u64)
+  tfhdBody.writeUInt32BE(11, 16); // sample_descriptions_offset (u32)
+  tfhdBody.writeUInt32BE(22, 20); // default_sample_duration (u32)
+  tfhdBody.writeUInt32BE(33, 24); // default_sample_size (u32)
+  const tfhd = buildBox('tfhd', tfhdBody);
+
+  // Build trun with flags 0x000305 (data-offset present) and data_offset 600
+  const trunBody = Buffer.alloc(20);
+  trunBody.writeUInt32BE(0x000305, 0); // version/flags with data-offset
+  trunBody.writeUInt32BE(0, 4); // sample_count
+  trunBody.writeInt32BE(600, 8); // data_offset
+  trunBody.writeUInt32BE(0, 12); // first_sample_flags
+  trunBody.writeUInt32BE(0, 16); // padding for simplicity
+  const trun = buildBox('trun', trunBody);
+
+  const traf = buildBox('traf', Buffer.concat([tfhd, trun]));
+  return buildBox('moof', traf);
+}
+
+test('normalizeFragments: rewrites tfhd base-data-offset to moof-relative', () => {
+  const ctx = createContext();
+  const normalizeFragments = ctx.__exports.normalizeFragments;
+
+  const moof = buildMoofWithTfhd(0); // base_data_offset = 0, will be corrected to moof.start
+  const buf = Buffer.concat([moof]);
+
+  // Verify preconditions
+  assert.strictEqual(buf.readUInt32BE(4), 0x6d6f6f66, 'Expected moof box');
+
+  const originalLength = buf.length;
+  const result = Buffer.from(normalizeFragments(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length)));
+
+  assert.strictEqual(result.length, originalLength, 'Buffer length should be unchanged');
+
+  // tfhd is at offset 16 (after moof header + traf header)
+  const tfhdStart = 16;
+  const tfhdSize = result.readInt32BE(tfhdStart);
+  // Original tfhd: 8 header + 28 body = 36. After removing 8 bytes: 36 - 8 = 28.
+  assert.strictEqual(tfhdSize, 28, 'tfhd box size should be 8 smaller than original (36-8)');
+
+  // tfhd flags should be updated to 0x020038
+  const tfhdFlags = result.readUInt32BE(tfhdStart + 8);
+  assert.strictEqual(tfhdFlags, 0x020038, 'base-data-offset should be cleared and default-base-is-moof set');
+
+  // track_ID should be preserved (1)
+  const trackId = result.readUInt32BE(tfhdStart + 12);
+  assert.strictEqual(trackId, 1, 'track_ID should be preserved');
+
+  // Sample values should be preserved (11, 22, 33) - they move down by 8 due to copyWithin
+  // Original positions in body: +16 (11), +20 (22), +24 (33)
+  // After copyWithin(body+8, body+16, body+end), they shift to: +8, +12, +16
+  const defaultSampleDesc = result.readUInt32BE(tfhdStart + 8 + 8); // body starts at +8, then +8 after copyWithin
+  const defaultSampleDur = result.readUInt32BE(tfhdStart + 8 + 12);
+  const defaultSampleSize = result.readUInt32BE(tfhdStart + 8 + 16);
+  assert.strictEqual(defaultSampleDesc, 11, 'default_sample_descriptions_offset should be preserved');
+  assert.strictEqual(defaultSampleDur, 22, 'default_sample_duration should be preserved');
+  assert.strictEqual(defaultSampleSize, 33, 'default_sample_size should be preserved');
+
+  // After tfhd, there should be an 8-byte 'free' box (at offset 16 + 28 = 44)
+  const freeStart = tfhdStart + tfhdSize;
+  const freeSize = result.readUInt32BE(freeStart);
+  assert.strictEqual(freeSize, 8, 'free box should be 8 bytes');
+  const freeType = result.toString('ascii', freeStart + 4, freeStart + 8);
+  assert.strictEqual(freeType, 'free', 'box type should be "free"');
+
+  // trun should start at the same position (after moof header + traf header + tfhd + free)
+  const trunStart = freeStart + 8;
+  const trunType = result.toString('ascii', trunStart + 4, trunStart + 8);
+  assert.strictEqual(trunType, 'trun', 'trun should follow the free box');
+
+  // data_offset should still be 600 (no change because base was already 0)
+  const dataOffset = result.readInt32BE(trunStart + 16);
+  assert.strictEqual(dataOffset, 600, 'data_offset should still be 600');
+});
+
+test('normalizeFragments: keeps data_offset when base_data_offset is the moof start', () => {
+  const ctx = createContext();
+  const normalizeFragments = ctx.__exports.normalizeFragments;
+
+  // Create a 100-byte 'free' box first, then moof at offset 100
+  const preFree = buildBox('free', Buffer.alloc(92)); // 100 bytes total
+  const moof = buildMoofWithTfhd(100); // base_data_offset = 100 (matches moof start, so no shift)
+
+  const buf = Buffer.concat([preFree, moof]);
+  const originalLength = buf.length;
+
+  const result = Buffer.from(normalizeFragments(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length)));
+
+  assert.strictEqual(result.length, originalLength, 'Buffer length should be unchanged');
+
+  // Find trun (after preFree + moof header + traf header + tfhd + free)
+  // preFree is 100 bytes, moof header 8, traf header 8, tfhd 28, free 8 = 152
+  const trunStart = 100 + 8 + 8 + 28 + 8;
+  const trunType = result.toString('ascii', trunStart + 4, trunStart + 8);
+  assert.strictEqual(trunType, 'trun', 'trun should be at expected position');
+
+  // data_offset should be corrected: original was 600, base was 100 (matches moof),
+  // so shift = 0, data_offset should remain 600
+  const dataOffset = result.readInt32BE(trunStart + 16);
+  assert.strictEqual(dataOffset, 600, 'data_offset should remain 600');
+});
+
+test('normalizeFragments: adjusts data_offset when moof is not at start', () => {
+  const ctx = createContext();
+  const normalizeFragments = ctx.__exports.normalizeFragments;
+
+  // Create moof with base_data_offset = 0, moof at offset 100, data_offset = 700
+  const preFree = buildBox('free', Buffer.alloc(92)); // 100 bytes
+
+  // Build tfhd with base_data_offset = 0
+  const tfhdBody = Buffer.alloc(28);
+  tfhdBody.writeUInt32BE(0x000039, 0); // version/flags
+  tfhdBody.writeUInt32BE(1, 4); // track_ID
+  tfhdBody.writeBigUInt64BE(BigInt(0), 8); // base_data_offset = 0
+  tfhdBody.writeUInt32BE(11, 16);
+  tfhdBody.writeUInt32BE(22, 20);
+  tfhdBody.writeUInt32BE(33, 24);
+  const tfhd = buildBox('tfhd', tfhdBody);
+
+  // Build trun with data_offset = 700
+  const trunBody = Buffer.alloc(20);
+  trunBody.writeUInt32BE(0x000305, 0); // version/flags with data-offset
+  trunBody.writeUInt32BE(0, 4); // sample_count
+  trunBody.writeInt32BE(700, 8); // data_offset = 700
+  trunBody.writeUInt32BE(0, 12);
+  trunBody.writeUInt32BE(0, 16);
+  const trun = buildBox('trun', trunBody);
+
+  const traf = buildBox('traf', Buffer.concat([tfhd, trun]));
+  const moof = buildBox('moof', traf);
+
+  const buf = Buffer.concat([preFree, moof]);
+
+  const result = Buffer.from(normalizeFragments(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length)));
+
+  // Find trun: preFree(100) + moof header(8) + traf header(8) + tfhd(28) + free(8) = 152
+  const trunStart = 100 + 8 + 8 + 28 + 8;
+
+  // Absolute offset 700 is 600 bytes from the moof at 100.
+  const dataOffset = result.readInt32BE(trunStart + 16);
+  assert.strictEqual(dataOffset, 600, 'data_offset should become 600');
+});
+
+test('normalizeFragments: is idempotent', () => {
+  const ctx = createContext();
+  const normalizeFragments = ctx.__exports.normalizeFragments;
+
+  const moof = buildMoofWithTfhd(0);
+  const buf = Buffer.concat([moof]);
+
+  const result1 = Buffer.from(normalizeFragments(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length)));
+  const result2 = Buffer.from(normalizeFragments(result1.buffer.slice(result1.byteOffset, result1.byteOffset + result1.length)));
+
+  assert.deepStrictEqual(result2, result1, 'Running twice should give same bytes as once');
+});
+
+test('normalizeFragments: does not throw on garbage or empty buffers', () => {
+  const ctx = createContext();
+  const normalizeFragments = ctx.__exports.normalizeFragments;
+
+  const garbage = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xFF]);
+  const garbageCopy = Buffer.from(garbage);
+  const result = Buffer.from(normalizeFragments(garbage.buffer.slice(garbage.byteOffset, garbage.byteOffset + garbage.length)));
+  assert.deepStrictEqual(result, garbageCopy, 'garbage buffer should be unchanged');
+
+  const empty = Buffer.alloc(0);
+  normalizeFragments(empty.buffer.slice(empty.byteOffset, empty.byteOffset + empty.length));
+  assert.strictEqual(empty.length, 0, 'empty buffer should remain empty');
+});
+
+test('goLive: does not seek when close to live edge', () => {
+  const ctx = createContext();
+  const LiveTile = ctx.__exports.LiveTile;
+
+  const video = {
+    currentTime: 12,
+    buffered: {
+      length: 1,
+      start: () => 0,
+      end: (i) => 24
+    },
+    play: () => Promise.resolve()
+  };
+
+  const tile = { video };
+  LiveTile.prototype.goLive.call(tile);
+
+  // end - currentTime = 24 - 12 = 12, which is <= LIVE_MAX_LAG_SEC (30)
+  // and currentTime >= buffered.start(0), so no seek should happen
+  assert.strictEqual(video.currentTime, 12, 'currentTime should remain 12');
+});
+
+test('goLive: seeks to end - LIVE_JOIN_SEC when joining or far behind', () => {
+  const ctx = createContext();
+  const LiveTile = ctx.__exports.LiveTile;
+
+  const video = {
+    currentTime: 0,
+    buffered: {
+      length: 1,
+      start: () => 0,
+      end: (i) => 84
+    },
+    play: () => Promise.resolve()
+  };
+
+  const tile = { video };
+  LiveTile.prototype.goLive.call(tile);
+
+  // end - currentTime = 84 - 0 = 84, which is > LIVE_MAX_LAG_SEC (30)
+  // so it should seek to max(buffered.start(0), end - LIVE_JOIN_SEC) = max(0, 84 - 10) = 74
+  assert.strictEqual(video.currentTime, 74, 'currentTime should seek to 74');
 });

@@ -279,6 +279,54 @@ function mimeFromMp4(buffer) {
   }
 }
 
+/* MSE rejects fragments that use tfhd base-data-offset (what FFmpeg writes
+ * without default_base_moof). Rewrite them in place to moof-relative
+ * addressing: the 8-byte field becomes a trailing 'free' box, so no other
+ * offset moves. Returns the same buffer. */
+function normalizeFragments(buffer) {
+  const d = new DataView(buffer);
+  const u8 = new Uint8Array(buffer);
+  const boxes = (start, end) => {
+    const out = [];
+    let p = start;
+    while (p + 8 <= end) {
+      let size = d.getUint32(p);
+      let head = 8;
+      if (size === 1) {
+        if (p + 16 > end) break;
+        size = Number(d.getBigUint64(p + 8));
+        head = 16;
+      } else if (size === 0) size = end - p;
+      if (size < head || p + size > end) break;
+      out.push({ type: d.getUint32(p + 4), start: p, body: p + head, end: p + size });
+      p += size;
+    }
+    return out;
+  };
+  const MOOF = 0x6d6f6f66, TRAF = 0x74726166, TFHD = 0x74666864, TRUN = 0x7472756e, FREE = 0x66726565;
+  for (const moof of boxes(0, buffer.byteLength)) {
+    if (moof.type !== MOOF) continue;
+    for (const traf of boxes(moof.body, moof.end)) {
+      if (traf.type !== TRAF) continue;
+      const kids = boxes(traf.body, traf.end);
+      const tfhd = kids.find((k) => k.type === TFHD);
+      if (!tfhd || tfhd.body - tfhd.start !== 8 || tfhd.end - tfhd.body < 16) continue;
+      const flags = d.getUint32(tfhd.body);
+      if (!(flags & 1)) continue;
+      const shift = Number(d.getBigUint64(tfhd.body + 8)) - moof.start;
+      const truns = kids.filter((k) => k.type === TRUN);
+      // Without a data offset in every run there is no field to correct.
+      if (shift !== 0 && !truns.every((t) => d.getUint32(t.body) & 1)) continue;
+      if (shift !== 0) for (const t of truns) d.setInt32(t.body + 8, d.getInt32(t.body + 8) + shift);
+      d.setUint32(tfhd.body, (flags & ~1) | 0x020000);
+      u8.copyWithin(tfhd.body + 8, tfhd.body + 16, tfhd.end);
+      d.setUint32(tfhd.start, tfhd.end - tfhd.start - 8);
+      d.setUint32(tfhd.end - 8, 8);
+      d.setUint32(tfhd.end - 4, FREE);
+    }
+  }
+  return buffer;
+}
 /* ------------------------------------------------------- MSE segment player */
 
 /* Serializes ArrayBuffer appends into one SourceBuffer (appendBuffer must not
@@ -330,6 +378,7 @@ class SegmentPlayer {
   get ready() { return this.sb && this.ms && this.ms.readyState === 'open'; }
 
   async push(buffer) {
+    normalizeFragments(buffer);
     const mime = mimeFromMp4(buffer);
     if (mime === null) throw new Error('Unrecognised video segment');
     if (this.error) throw this.error;
@@ -508,6 +557,8 @@ class SegmentPlayer {
 
 const LIVE_POLL_MS = 4000;
 const LIVE_KEEP_SEC = 90;
+const LIVE_MAX_LAG_SEC = 30;
+const LIVE_JOIN_SEC = 10;
 
 class LiveTile {
   constructor(grid, cam, tier, h265) {
@@ -612,8 +663,9 @@ class LiveTile {
     const b = this.video.buffered;
     if (!b.length) return;
     const end = b.end(b.length - 1);
-    if (this.video.currentTime < end - 3) {
-      this.video.currentTime = Math.max(b.start(0), end - 1);
+    // Play clips through; only jump when joining or far behind.
+    if (end - this.video.currentTime > LIVE_MAX_LAG_SEC || this.video.currentTime < b.start(0)) {
+      this.video.currentTime = Math.max(b.start(0), end - LIVE_JOIN_SEC);
     }
     this.video.play().catch(() => { /* autoplay policy; user gesture (unmute) retries */ });
   }
