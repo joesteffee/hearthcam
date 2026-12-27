@@ -56,6 +56,7 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 use anyhow::Context as _;
@@ -79,6 +80,9 @@ const HISTORY_HTML: &str = include_str!("../web/static/history.html");
 const STATUS_HTML: &str = include_str!("../web/static/status.html");
 const APP_JS: &str = include_str!("../web/static/app.js");
 const STYLE_CSS: &str = include_str!("../web/static/style.css");
+const HISTORY_CORE_JS: &str = include_str!("../web/static/history-core.js");
+const HISTORY_JS: &str = include_str!("../web/static/history.js");
+const HISTORY_CSS: &str = include_str!("../web/static/history.css");
 
 // ------------------------------------------------------------------- constants
 
@@ -337,6 +341,9 @@ pub fn router(db: Db, cfg: Config) -> Router {
         .route("/logout", post(logout))
         .route("/static/app.js", get(js_asset))
         .route("/static/style.css", get(css_asset))
+        .route("/static/history-core.js", get(history_core_js_asset))
+        .route("/static/history.js", get(history_js_asset))
+        .route("/static/history.css", get(history_css_asset))
         .with_state(state.clone());
 
     // Authenticated pages (redirect to /login when unauthenticated).
@@ -360,6 +367,10 @@ pub fn router(db: Db, cfg: Config) -> Router {
             get(api_live_playlist),
         )
         .route("/api/cameras/{cam}/{tier}/download", get(api_download))
+        .route(
+            "/api/cameras/{cam}/{tier}/thumb",
+            get(api_camera_tier_thumb),
+        )
         .route("/api/status", get(api_status))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -552,6 +563,36 @@ async fn css_asset() -> Response {
         .into_response()
 }
 
+async fn history_core_js_asset() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        HISTORY_CORE_JS,
+    )
+        .into_response()
+}
+
+async fn history_js_asset() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        HISTORY_JS,
+    )
+        .into_response()
+}
+
+async fn history_css_asset() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        HISTORY_CSS,
+    )
+        .into_response()
+}
+
 // ------------------------------------------------------------------ segments
 
 fn stream_exists(state: &AppState, cam: &str, tier: &str) -> bool {
@@ -615,6 +656,11 @@ async fn segment_file(
 struct RangeQuery {
     from: Option<u64>,
     to: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThumbQuery {
+    t: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -787,6 +833,156 @@ async fn api_download(
         body,
     )
         .into_response()
+}
+
+// -------------------------------------------------------------------- thumb
+
+static THUMB_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+fn thumb_sem() -> &'static tokio::sync::Semaphore {
+    THUMB_SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
+/// FIFO thumbnail cache: Vec of ((PathBuf, u64), Vec<u8>), max 1500 entries.
+static THUMB_CACHE: Mutex<Vec<((PathBuf, u64), Vec<u8>)>> = Mutex::new(Vec::new());
+const THUMB_CACHE_MAX: usize = 1500;
+
+fn thumb_cache_get(path: &Path, offset: u64) -> Option<Vec<u8>> {
+    THUMB_CACHE
+        .lock()
+        .ok()?
+        .iter()
+        .find(|((p, o), _)| p == path && *o == offset)
+        .map(|(_, v)| v.clone())
+}
+
+fn thumb_cache_put(path: PathBuf, offset: u64, jpeg: Vec<u8>) {
+    if let Ok(mut cache) = THUMB_CACHE.lock() {
+        cache.retain(|((p, o), _)| !(p == &path && *o == offset));
+        cache.push(((path, offset), jpeg));
+        if cache.len() > THUMB_CACHE_MAX {
+            let excess = cache.len() - THUMB_CACHE_MAX;
+            cache.drain(0..excess);
+        }
+    }
+}
+
+/// `GET /api/cameras/{cam}/{tier}/thumb?t=<epoch_ms>` — a single JPEG thumbnail
+/// at the requested instant, extracted via ffmpeg. The offset within the
+/// segment is rounded down to an even number of seconds (keyframe-aligned in
+/// typical recordings). Semaphores limit concurrent ffmpeg spawns; results are
+/// cached by (canonical_path, offset).
+async fn api_camera_tier_thumb(
+    State(state): State<AppState>,
+    axum::extract::Path((cam, tier)): axum::extract::Path<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<ThumbQuery>,
+) -> Response {
+    if !stream_exists(&state, &cam, &tier) {
+        return error_response(StatusCode::NOT_FOUND, "unknown camera or tier");
+    }
+
+    let rows = match state.db.segments_between(&cam, &tier, q.t, q.t + 1) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "thumb segments_between");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "db error");
+        }
+    };
+
+    let seg = rows
+        .into_iter()
+        .find(|r| r.start_ms <= q.t && q.t < r.end_ms);
+    let seg = match seg {
+        Some(s) => s,
+        None => return error_response(StatusCode::NOT_FOUND, "no segment at timestamp"),
+    };
+
+    let root = state.cfg.recordings.root.as_path();
+    let target = root.join(&seg.path);
+    let (canonical_root, canonical_target) =
+        match (std::fs::canonicalize(root), std::fs::canonicalize(&target)) {
+            (Ok(r), Ok(t)) => (r, t),
+            _ => return error_response(StatusCode::NOT_FOUND, "segment file not found"),
+        };
+    if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
+        return error_response(StatusCode::NOT_FOUND, "segment file not accessible");
+    }
+
+    let offset_secs = ((q.t - seg.start_ms) / 1000) & !1u64; // round down to even
+
+    // Check cache before acquiring the semaphore.
+    if let Some(jpeg) = thumb_cache_get(&canonical_target, offset_secs) {
+        return thumb_response(jpeg);
+    }
+
+    let _permit = match thumb_sem().acquire().await {
+        Ok(p) => p,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "semaphore closed"),
+    };
+
+    let jpeg = match extract_thumbnail(&state, &canonical_target, offset_secs).await {
+        Some(j) => j,
+        None if offset_secs > 0 => {
+            match extract_thumbnail(&state, &canonical_target, 0).await {
+                Some(j) => j,
+                None => return error_response(StatusCode::NOT_FOUND, "thumbnail extraction failed"),
+            }
+        }
+        None => return error_response(StatusCode::NOT_FOUND, "thumbnail extraction failed"),
+    };
+
+    thumb_cache_put(canonical_target, offset_secs, jpeg.clone());
+    thumb_response(jpeg)
+}
+
+fn thumb_response(jpeg: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "private, max-age=86400"),
+        ],
+        axum::body::Body::from(jpeg),
+    )
+        .into_response()
+}
+
+/// Extract a single JPEG thumbnail at the given offset from a video segment.
+async fn extract_thumbnail(state: &AppState, path: &Path, offset_secs: u64) -> Option<Vec<u8>> {
+    let mut cmd = tokio::process::Command::new(&state.cfg.ffmpeg_bin);
+    cmd.args([
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-ss",
+        &offset_secs.to_string(),
+        "-i",
+    ])
+    .arg(path)
+    .args([
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=320:-2",
+        "-q:v",
+        "6",
+        "-f",
+        "mjpeg",
+        "pipe:1",
+    ])
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+
+    Some(output.stdout)
 }
 
 /// Pipe the concatenated MP4 segments through ffmpeg into a fast-start MP4.
@@ -1138,5 +1334,46 @@ mod tests {
         assert!(a
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn thumb_cache_fifo_eviction() {
+        // Clear cache before test
+        {
+            let mut cache = THUMB_CACHE.lock().unwrap();
+            cache.clear();
+        }
+
+        // Fill cache beyond capacity (1500 entries)
+        for i in 0..(THUMB_CACHE_MAX + 100) {
+            let path = PathBuf::from(format!("/fake/path{}.mp4", i));
+            let offset = i as u64;
+            let data = vec![i as u8; 10];
+            thumb_cache_put(path, offset, data);
+        }
+
+        // Cache should not exceed THUMB_CACHE_MAX
+        {
+            let cache = THUMB_CACHE.lock().unwrap();
+            assert_eq!(cache.len(), THUMB_CACHE_MAX);
+        }
+
+        // The oldest entries (first 100) should be evicted, so they are not in cache
+        for i in 0..100 {
+            let path = PathBuf::from(format!("/fake/path{}.mp4", i));
+            assert!(thumb_cache_get(&path, i as u64).is_none());
+        }
+
+        // The newest entries should still be present
+        for i in (100..(THUMB_CACHE_MAX + 100)).step_by(10) {
+            let path = PathBuf::from(format!("/fake/path{}.mp4", i));
+            assert!(thumb_cache_get(&path, i as u64).is_some());
+        }
+
+        // Clean up
+        {
+            let mut cache = THUMB_CACHE.lock().unwrap();
+            cache.clear();
+        }
     }
 }
