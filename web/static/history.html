@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hearthcam — History</title>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/history.css">
 </head>
-<body data-page="history">
+<body data-page="timeline">
   <header class="topbar">
     <span class="brand">🔥 Hearthcam</span>
     <nav>
@@ -16,41 +17,88 @@
       <button id="logout" class="btn ghost" type="button">Log out</button>
     </nav>
   </header>
-  <main>
-    <section class="controls">
-      <label>Camera
-        <select id="sel-cam"></select>
-      </label>
-      <label>Tier
-        <select id="sel-tier"></select>
-      </label>
-      <label>Date
-        <input id="date" type="date">
-      </label>
-      <button id="btn-load" class="btn" type="button">Load</button>
-      <span class="spacer"></span>
-      <label class="inline"><input id="chk-remux" type="checkbox"> remux (ffmpeg fast-start)</label>
-      <button id="btn-download" class="btn" type="button">⬇ Download day</button>
-    </section>
 
-    <section class="player-wrap">
-      <video id="player" controls playsinline muted></video>
-      <div class="rate-row">
-        <span class="muted">Speed</span>
-        <button class="btn rate active" data-rate="1" type="button">1×</button>
-        <button class="btn rate" data-rate="2" type="button">2×</button>
-        <button class="btn rate" data-rate="4" type="button">4×</button>
-        <span id="play-msg" class="muted"></span>
+  <main class="timeline-layout">
+    <!-- Toolbar -->
+    <section class="toolbar">
+      <div class="toolbar-left">
+        <div id="cams" class="cam-list"></div>
+        <div class="date-controls">
+          <button id="day-prev" class="btn" type="button" title="Previous day" aria-label="Previous day">◀</button>
+          <input id="date" type="date" aria-label="Date">
+          <button id="day-next" class="btn" type="button" title="Next day" aria-label="Next day">▶</button>
+          <button id="day-today" class="btn" type="button">Today</button>
+        </div>
+      </div>
+      <div class="toolbar-right">
+        <select id="sel-tier" aria-label="Camera tier"></select>
+        <button id="btn-download" class="btn" type="button">⬇ Download</button>
+        <label class="inline-label">
+          <input id="chk-remux" type="checkbox"> fast-start
+        </label>
       </div>
     </section>
 
-    <section>
-      <h2>Timeline <span id="tl-label" class="muted"></span></h2>
-      <div id="timeline" class="timeline" title="Click to play from here"></div>
-      <div class="tl-hours" id="tl-hours"></div>
-      <p id="hist-msg" class="muted"></p>
+    <!-- Video stage -->
+    <section id="stage">
+      <video id="player" playsinline></video>
+      <img id="scrub-img" alt="" hidden>
+      <div id="stage-time"></div>
+      <div id="stage-msg"></div>
+    </section>
+
+    <!-- Transport controls -->
+    <section class="transport">
+      <button id="btn-prev-rec" class="btn transport-btn" type="button" title="Previous recording (Page Up)" aria-label="Previous recording">⏮</button>
+      <button id="btn-back" class="btn transport-btn" type="button" title="Back 10 seconds (←)" aria-label="Back 10 seconds">−10s</button>
+      <button id="btn-play" class="btn primary transport-btn transport-play" type="button" title="Play/pause (Space)" aria-label="Play or pause">▶</button>
+      <button id="btn-fwd" class="btn transport-btn" type="button" title="Forward 10 seconds (→)" aria-label="Forward 10 seconds">+10s</button>
+      <button id="btn-next-rec" class="btn transport-btn" type="button" title="Next recording (Page Down)" aria-label="Next recording">⏭</button>
+      <span id="clock" class="clock"></span>
+      <div class="spacer"></div>
+      <div id="speeds" class="speed-buttons">
+        <button class="btn chip" data-rate="0.5" type="button" title="Speed 0.5×">0.5×</button>
+        <button class="btn chip active" data-rate="1" type="button" title="Speed 1×">1×</button>
+        <button class="btn chip" data-rate="2" type="button" title="Speed 2×">2×</button>
+        <button class="btn chip" data-rate="4" type="button" title="Speed 4×">4×</button>
+        <button class="btn chip" data-rate="8" type="button" title="Speed 8×">8×</button>
+      </div>
+      <button id="btn-mute" class="btn transport-btn" type="button" title="Mute/unmute (M)" aria-label="Mute or unmute">🔊</button>
+      <button id="btn-full" class="btn transport-btn" type="button" title="Fullscreen (F)" aria-label="Fullscreen">⛶</button>
+    </section>
+
+    <!-- Editor panel -->
+    <section class="editor-panel">
+      <div class="editor-header">
+        <span id="view-label" class="view-label"></span>
+        <div class="editor-controls">
+          <button id="zoom-out" class="btn" type="button" title="Zoom out (Scroll up)" aria-label="Zoom out">−</button>
+          <button id="zoom-in" class="btn" type="button" title="Zoom in (Scroll down)" aria-label="Zoom in">+</button>
+          <button class="btn" data-span="86400000" type="button">24h</button>
+          <button class="btn" data-span="21600000" type="button">6h</button>
+          <button class="btn" data-span="3600000" type="button">1h</button>
+          <button class="btn" data-span="600000" type="button">10m</button>
+        </div>
+      </div>
+      <div id="filmstrip"></div>
+      <div id="timeline" role="slider" aria-label="Recording timeline" tabindex="0">
+        <canvas id="tl-canvas"></canvas>
+      </div>
+      <div id="overview">
+        <canvas id="ov-canvas"></canvas>
+        <div id="ov-window"></div>
+      </div>
     </section>
   </main>
+
+  <!-- Hover preview tooltip -->
+  <div id="hover" hidden>
+    <img id="hover-img" alt="">
+    <div id="hover-time"></div>
+  </div>
+
   <script src="/static/app.js"></script>
+  <script src="/static/history-core.js"></script>
+  <script src="/static/history.js"></script>
 </body>
 </html>
