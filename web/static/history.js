@@ -404,7 +404,7 @@
     }, 3000);
 
     refreshTimer = setInterval(() => {
-      const mySeq = ++loadSeq;
+      const mySeq = loadSeq;
       if (localDate(dayFrom) === localDate(Date.now())) {
         HC.json(
           `/api/cameras/${encodeURIComponent(cam)}/${encodeURIComponent(tier)}/segments` +
@@ -630,7 +630,7 @@
     if (ev.button !== 0) return;
     ev.preventDefault();
     timeline.setPointerCapture(ev.pointerId);
-    activePointers.set(ev.pointerId, true);
+    activePointers.set(ev.pointerId, ev.clientX);
 
     if (activePointers.size >= 2) {
       if (dragging) endScrub();
@@ -642,6 +642,10 @@
     const x = ev.clientX - rect.left;
     const ms = HistoryCore.xToMs(view, rect.width, x);
 
+    if (scrubHideTimer) {
+      clearTimeout(scrubHideTimer);
+      scrubHideTimer = null;
+    }
     dragging = true;
     scrubMs = ms;
     dragWasPlaying = playing;
@@ -658,16 +662,19 @@
 
   function onTimelinePointerMove(ev) {
     if (activePointers.has(ev.pointerId)) {
-      // Pinch zoom when two pointers are down
+      const spread = () => {
+        const [a, b] = [...activePointers.values()];
+        return Math.abs(a - b);
+      };
+      const before = activePointers.size === 2 ? spread() : 0;
+      activePointers.set(ev.pointerId, ev.clientX);
       if (activePointers.size === 2) {
-        const ids = [...activePointers.keys()];
-        const p1 = timeline.getBoundingClientRect();
-        const prevDist = Math.abs(ev.clientX - ids[0]);
-        const newDist = Math.abs(ev.clientX - ids[1]);
-        if (prevDist > 0) {
-          const factor = prevDist / newDist;
-          const center = (view.from + view.to) / 2;
-          view = HistoryCore.zoom(view, center, factor, dayFrom);
+        const after = spread();
+        if (before > 0 && after > 0) {
+          const box = timeline.getBoundingClientRect();
+          const [a, b] = [...activePointers.values()];
+          const anchor = HistoryCore.xToMs(view, box.width, (a + b) / 2 - box.left);
+          view = HistoryCore.zoom(view, anchor, before / after, dayFrom);
           drawAll();
           scheduleFilmstrip();
         }
@@ -787,6 +794,8 @@
     if (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'TEXTAREA') {
       return;
     }
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.key === ' ' && ev.target.tagName === 'BUTTON' && ev.target.matches(':focus-visible')) return;
 
     switch (ev.key) {
       case ' ':
@@ -939,6 +948,7 @@
   function requestPreview(ms) {
     const idx = HistoryCore.indexAt(segments, ms);
     if (idx === -1 || !segments[idx] || ms < segments[idx].start_ms || ms >= segments[idx].end_ms) {
+      hoverWanted = null;
       hoverImg.removeAttribute('src');
       hoverTime.textContent = HC.fmtDateTime(ms) + ' · No recording';
       return;
@@ -954,22 +964,20 @@
     getThumb(ms).then(objUrl => {
       previewLoading = false;
 
-      if (hoverWanted && hoverWanted.ms === ms && hoverWanted.cam === cam) {
+      // Show it even if the pointer has moved on, then fetch the newest position.
+      if (hoverWanted && hoverWanted.cam === cam) {
         if (objUrl) {
-          if (!hover.hidden) {
-            hoverImg.src = objUrl;
-          }
+          if (!hover.hidden) hoverImg.src = objUrl;
           if (dragging) {
             scrubImg.src = objUrl;
             scrubImg.hidden = false;
           }
-        } else {
+        } else if (hoverWanted.ms === ms) {
           hoverImg.removeAttribute('src');
           hoverTime.textContent = HC.fmtDateTime(ms) + ' · No recording';
         }
       }
 
-      // Load newest wanted if changed
       if (hoverWanted && (hoverWanted.ms !== ms || hoverWanted.cam !== cam)) {
         requestPreview(hoverWanted.ms);
       }
@@ -1081,29 +1089,6 @@
 
     timeline.setAttribute('aria-valuenow', view.from);
     timeline.setAttribute('aria-valuemax', view.to);
-  }
-
-  function drawPlayhead(ms) {
-    drawAll();
-  }
-
-  function drawPlayheadAt(w, ms) {
-    const rect = timeline.getBoundingClientRect();
-    const h = rect.height;
-    const x = HistoryCore.msToX(view, w, ms);
-    
-    tlCtx.strokeStyle = '#ff6b35';
-    tlCtx.lineWidth = 2;
-    tlCtx.beginPath();
-    tlCtx.moveTo(x, 0);
-    tlCtx.lineTo(x, h);
-    tlCtx.stroke();
-
-    // Draw knob
-    tlCtx.fillStyle = '#ff6b35';
-    tlCtx.beginPath();
-    tlCtx.arc(x, 10, 6, 0, Math.PI * 2);
-    tlCtx.fill();
   }
 
   function drawOverview() {
